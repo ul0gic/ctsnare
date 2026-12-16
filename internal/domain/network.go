@@ -22,4 +22,7 @@ type NetworkCluster struct {
 
 	// Does:  Holds a bounded preview of the names, highest score first, never the whole membership.
 	SampleDomains []string
+
+	// Does:  Names the category most of the cluster's sites carry, ties going to the first by name.
+	Category string
 }

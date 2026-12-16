@@ -16,7 +16,23 @@ import (
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
-const campaignFirstSeenMinWidth = 110
+// Why: The rows are built in this order by campaignToRow, so a column is hidden by its width and never removed.
+var campaignColumnSet = []fitColumn{
+	{"ID", 6, 0},
+	{"Names", 5, 0},
+	{"Live", 4, 0},
+	{"State", 6, 0},
+	{"Score", 5, 0},
+	{"Type", 12, 0},
+	{"Issuer", 14, 4},
+	{"Suffix", 7, 2},
+	{"Shape", 9, 3},
+	{"First seen", len(seenLayout), 5},
+	{"Last seen", len(seenLayout), 1},
+	{"Sample", 30, 0},
+}
+
+const campaignSampleColumn = 11
 
 // Why: A dark campaign's full timeline wraps to three lines at 80 columns, so the view keeps three under the table.
 const campaignTimelineLines = 3
@@ -26,16 +42,17 @@ type CampaignsModel struct {
 	campaigns []domain.Campaign
 	loading   bool
 	failed    bool
-	store     domain.CampaignStore
-	width     int
-	height    int
-	ready     bool
-	showFirst bool
+	store     Store
+	// Does:  Holds each listed campaign's most common category and sample name, by campaign id.
+	traits map[int64]domain.CampaignTraits
+	width  int
+	height int
+	ready  bool
 }
 
-func NewCampaignsModel(store domain.CampaignStore) CampaignsModel {
+func NewCampaignsModel(store Store) CampaignsModel {
 	t := table.New(
-		table.WithColumns(campaignTableColumns(false)),
+		table.WithColumns(fitColumns(campaignColumnSet, campaignSampleColumn, 0)),
 		table.WithFocused(true),
 		table.WithHeight(10),
 	)
@@ -60,8 +77,6 @@ func NewCampaignsModel(store domain.CampaignStore) CampaignsModel {
 }
 
 func (m CampaignsModel) Update(msg tea.Msg) (CampaignsModel, tea.Cmd) {
-	var cmd tea.Cmd
-
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		return m.resize(msg), nil
@@ -73,8 +88,7 @@ func (m CampaignsModel) Update(msg tea.Msg) (CampaignsModel, tea.Cmd) {
 		return m.handleKey(msg)
 	}
 
-	m.table, cmd = m.table.Update(msg)
-	return m, cmd
+	return m.updateTable(msg)
 }
 
 func (m CampaignsModel) resize(msg tea.WindowSizeMsg) CampaignsModel {
@@ -86,12 +100,9 @@ func (m CampaignsModel) resize(msg tea.WindowSizeMsg) CampaignsModel {
 		tableHeight = 3
 	}
 
-	showFirst := m.width >= campaignFirstSeenMinWidth
-	if showFirst != m.showFirst {
-		m.showFirst = showFirst
-		m.table.SetColumns(campaignTableColumns(showFirst))
-		m.table.SetRows(m.campaignsToRows())
-	}
+	m.table.SetColumns(fitColumns(campaignColumnSet, campaignSampleColumn, m.width-2))
+	// Why: Rows carry palette colours, and a palette change reaches every view as a resize.
+	m.table.SetRows(m.campaignsToRows())
 
 	m.table.SetWidth(m.width - 2)
 	m.table.SetHeight(tableHeight)
@@ -101,6 +112,7 @@ func (m CampaignsModel) resize(msg tea.WindowSizeMsg) CampaignsModel {
 
 func (m CampaignsModel) handleCampaignsLoaded(msg CampaignsLoadedMsg) CampaignsModel {
 	m.campaigns = msg.Campaigns
+	m.traits = msg.Traits
 	m.failed = msg.Failed
 	m.loading = false
 	m.table.SetRows(m.campaignsToRows())
@@ -115,9 +127,7 @@ func (m CampaignsModel) handleKey(msg tea.KeyPressMsg) (CampaignsModel, tea.Cmd)
 		return m.reload()
 	}
 
-	var cmd tea.Cmd
-	m.table, cmd = m.table.Update(msg)
-	return m, cmd
+	return m.updateTable(msg)
 }
 
 func (m CampaignsModel) openCampaign() (CampaignsModel, tea.Cmd) {
@@ -249,52 +259,54 @@ func (m CampaignsModel) renderHelpBar() string {
 	return " " + help
 }
 
-// Holds: Columns are in campaignToRow's cell order, with First seen just before Last seen.
-func campaignTableColumns(showFirst bool) []table.Column {
-	// Why: The cells and their padding fill 78 columns narrow and 108 wide, the tables inside 80 and 110 column terminals.
-	issuerWidth, lastWidth := 7, len(seenShortLayout)
-	if showFirst {
-		issuerWidth, lastWidth = 14, len(seenLayout)
+// Does:  Passes a message to the table, and redraws the rows when the highlight moved so only the highlighted row is plain.
+func (m CampaignsModel) updateTable(msg tea.Msg) (CampaignsModel, tea.Cmd) {
+	before := m.table.Cursor()
+	var cmd tea.Cmd
+	m.table, cmd = m.table.Update(msg)
+	if m.table.Cursor() != before {
+		m.table.SetRows(m.campaignsToRows())
 	}
-	cols := []table.Column{
-		{Title: "ID", Width: 6},
-		{Title: "Names", Width: 5},
-		{Title: "Live", Width: 4},
-		{Title: "State", Width: 6},
-		{Title: "Score", Width: 5},
-		{Title: "Issuer", Width: issuerWidth},
-		{Title: "Suffix", Width: 7},
-		{Title: "Shape", Width: 9},
-	}
-	if showFirst {
-		cols = append(cols, table.Column{Title: "First seen", Width: len(seenLayout)})
-	}
-	return append(cols, table.Column{Title: "Last seen", Width: lastWidth})
+	return m, cmd
 }
 
 func (m CampaignsModel) campaignsToRows() []table.Row {
+	cursor := m.table.Cursor()
 	rows := make([]table.Row, 0, len(m.campaigns))
-	for _, c := range m.campaigns {
-		rows = append(rows, m.campaignToRow(c))
+	for i, c := range m.campaigns {
+		rows = append(rows, m.campaignToRow(c, i == cursor))
 	}
 	return rows
 }
 
-func (m CampaignsModel) campaignToRow(c domain.Campaign) table.Row {
-	row := table.Row{
+func (m CampaignsModel) campaignToRow(c domain.Campaign, plain bool) table.Row {
+	t := m.traits[c.ID]
+	return table.Row{
 		strconv.FormatInt(c.ID, 10),
 		strconv.Itoa(c.BaseDomainCount),
-		strconv.Itoa(c.LiveCount),
-		c.State(),
-		strconv.Itoa(c.MaxScore),
+		paint(liveStyle(c.LiveCount), strconv.Itoa(c.LiveCount), plain),
+		paint(stateStyle(c.State()), c.State(), plain),
+		paint(scoreStyle(c.MaxScore), strconv.Itoa(c.MaxScore), plain),
+		paint(StyleType, textOrDash(t.Category), plain),
 		textOrDash(c.Issuer),
 		textOrDash(c.Suffix),
 		textOrDash(c.Shape),
+		formatSeen(c.FirstSeen),
+		formatSeen(c.LastSeen),
+		textOrDash(t.Sample),
 	}
-	if m.showFirst {
-		return append(row, formatSeen(c.FirstSeen), formatSeen(c.LastSeen))
+}
+
+// Does:  Picks a campaign state's colour: live green, staged in the MED colour, dark dim.
+func stateStyle(state string) lipgloss.Style {
+	switch state {
+	case domain.CampaignLive:
+		return StyleLive
+	case domain.CampaignStaged:
+		return StyleStaged
+	default:
+		return StyleHelpDesc
 	}
-	return append(row, formatSeenIn(c.LastSeen, seenShortLayout))
 }
 
 func textOrDash(s string) string {
@@ -304,20 +316,13 @@ func textOrDash(s string) string {
 	return s
 }
 
-const (
-	seenLayout      = "2006-01-02 15:04"
-	seenShortLayout = "01-02 15:04"
-)
+const seenLayout = "2006-01-02 15:04"
 
 func formatSeen(t time.Time) string {
-	return formatSeenIn(t, seenLayout)
-}
-
-func formatSeenIn(t time.Time, layout string) string {
 	if t.IsZero() {
 		return "-"
 	}
-	return t.UTC().Format(layout)
+	return t.UTC().Format(seenLayout)
 }
 
 func (m CampaignsModel) loadCampaignsCmd() tea.Cmd {
@@ -326,11 +331,20 @@ func (m CampaignsModel) loadCampaignsCmd() tea.Cmd {
 	}
 	store := m.store
 	return func() tea.Msg {
-		campaigns, err := store.ListCampaigns(context.Background(), domain.CampaignFilter{})
+		ctx := context.Background()
+		campaigns, err := store.ListCampaigns(ctx, domain.CampaignFilter{})
 		if err != nil {
 			// Why: A storage error's text can quote stored values, so the view states the failure in its own words.
 			return CampaignsLoadedMsg{Failed: true}
 		}
-		return CampaignsLoadedMsg{Campaigns: campaigns}
+		traits, err := store.CampaignTraits(ctx)
+		if err != nil {
+			return CampaignsLoadedMsg{Failed: true}
+		}
+		byID := make(map[int64]domain.CampaignTraits, len(traits))
+		for _, t := range traits {
+			byID[t.ID] = t
+		}
+		return CampaignsLoadedMsg{Campaigns: campaigns, Traits: byID}
 	}
 }

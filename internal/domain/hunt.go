@@ -296,3 +296,22 @@ type RescoreStore interface {
 type ReportStore interface {
 	Breakdown(ctx context.Context, since time.Duration) (Breakdown, error)
 }
+
+// Does:  Holds what a campaign's members share for a list view: their most common category and the top-scoring member's name.
+type CampaignTraits struct {
+	ID int64
+
+	Category string
+
+	Sample string
+}
+
+type CampaignTraitReader interface {
+	// Does:  Reads every campaign's traits in one grouped pass over the members, one entry per campaign.
+	CampaignTraits(ctx context.Context) ([]CampaignTraits, error)
+}
+
+type CategoryCounter interface {
+	// Does:  Counts the hits in each category under every filter field but Category, at most filter.Limit groups, largest first.
+	CategoryCounts(ctx context.Context, filter QueryFilter) ([]NameCount, error)
+}

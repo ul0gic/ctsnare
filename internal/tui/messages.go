@@ -20,6 +20,11 @@ type HitsLoadedMsg struct {
 	Hits []domain.Hit
 	// Does:  Reports that the store held more hits than the filter's limit, so Hits is a cut list.
 	More bool
+	// Does:  Names the category the load was filtered by, so a load the type bar has moved past is dropped.
+	Category string
+	// Does:  Holds the hit count per category under the same filter without its category, for the type bar.
+	TypeCounts []domain.NameCount
+	CountsErr  error
 }
 
 type SwitchViewMsg struct {
@@ -85,7 +90,9 @@ type ShowClusterMsg struct {
 
 type CampaignsLoadedMsg struct {
 	Campaigns []domain.Campaign
-	Failed    bool
+	// Does:  Holds each campaign's most common category and sample name, by campaign id.
+	Traits map[int64]domain.CampaignTraits
+	Failed bool
 }
 
 type ShowCampaignMsg struct {

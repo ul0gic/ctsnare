@@ -7,6 +7,7 @@ import (
 	"image/color"
 
 	"charm.land/lipgloss/v2"
+	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
 var hasDarkBackground = true
@@ -103,6 +104,36 @@ var StyleConfirmOverlay = lipgloss.NewStyle().
 	Background(colorHighSeverity).
 	Foreground(lipgloss.Color("#FFFFFF")).
 	Padding(0, 1)
+
+var StyleType = lipgloss.NewStyle().
+	Foreground(colorAppName)
+
+var StyleLive = lipgloss.NewStyle().
+	Foreground(colorLive)
+
+var StyleStaged = lipgloss.NewStyle().
+	Foreground(colorMedSeverity)
+
+// Does:  Picks the colour of a score's severity band, as the explorer colours a hit's score.
+func scoreStyle(score int) lipgloss.Style {
+	return SeverityStyle(string(domain.SeverityFor(score)))
+}
+
+// Does:  Picks green for a live count when any site answered and dim when none did.
+func liveStyle(live int) lipgloss.Style {
+	if live > 0 {
+		return StyleLive
+	}
+	return StyleHelpDesc
+}
+
+// Does:  Renders a cell in its style, or plain on the highlighted row, whose background a styled cell's reset would cut short.
+func paint(style lipgloss.Style, text string, plain bool) string {
+	if plain {
+		return text
+	}
+	return style.Render(text)
+}
 
 func SeverityStyle(severity string) lipgloss.Style {
 	switch severity {

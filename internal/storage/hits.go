@@ -432,6 +432,43 @@ func (d *DB) QueryHits(ctx context.Context, filter domain.QueryFilter) ([]domain
 	return hits, nil
 }
 
+const countByCategorySQL = `SELECT COALESCE(category, ''), COUNT(*) AS n FROM hits`
+
+func (d *DB) CategoryCounts(ctx context.Context, filter domain.QueryFilter) ([]domain.NameCount, error) {
+	filter.Category = ""
+	where, args := buildWhereClause(filter)
+
+	query := countByCategorySQL
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " GROUP BY category ORDER BY n DESC, category"
+	if filter.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, filter.Limit)
+	}
+
+	rows, err := d.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("counting hits by category: %w", err)
+	}
+	defer rows.Close()
+
+	var counts []domain.NameCount
+	for rows.Next() {
+		var nc domain.NameCount
+		if err := rows.Scan(&nc.Name, &nc.Count); err != nil {
+			return nil, fmt.Errorf("scanning category count: %w", err)
+		}
+		nc.Name = domainutil.CleanText(nc.Name, domain.MaxTextRunes)
+		counts = append(counts, nc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating category counts: %w", err)
+	}
+	return counts, nil
+}
+
 // Holds: Every hit the package returns is scanned here, so its names, issuer, log and title have passed CleanText.
 func scanHit(rows interface {
 	Scan(dest ...interface{}) error

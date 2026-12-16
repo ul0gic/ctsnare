@@ -5,6 +5,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +17,8 @@ import (
 )
 
 const (
-	filterFieldKeyword = iota
+	filterFieldType = iota
+	filterFieldKeyword
 	filterFieldScoreMin
 	filterFieldSeverity
 	filterFieldTimeRange
@@ -41,8 +43,11 @@ type FilterAppliedMsg struct {
 type FilterCancelledMsg struct{}
 
 type FilterModel struct {
-	inputs        []textinput.Model
-	activeField   int
+	inputs      []textinput.Model
+	activeField int
+	// Does:  Lists the categories the type field cycles through, in the type bar's order, empty first for all.
+	typeOptions   []string
+	typeIdx       int
 	severityIdx   int
 	timeRangeIdx  int
 	bookmarkedIdx int
@@ -52,8 +57,15 @@ type FilterModel struct {
 	errMsg        string
 }
 
-func NewFilterModel() FilterModel {
+func NewFilterModel(typeOptions []string, category string) FilterModel {
 	inputs := make([]textinput.Model, filterFieldCount)
+
+	scamType := textinput.New()
+	scamType.Placeholder = "all (◄/► to cycle)"
+	scamType.Prompt = "Scam type:  "
+	scamType.CharLimit = longest(typeOptions)
+	scamType.SetValue(category)
+	inputs[filterFieldType] = scamType
 
 	keyword := textinput.New()
 	keyword.Placeholder = "keyword filter"
@@ -118,7 +130,17 @@ func NewFilterModel() FilterModel {
 	return FilterModel{
 		inputs:      inputs,
 		activeField: filterFieldKeyword,
+		typeOptions: typeOptions,
+		typeIdx:     max(0, slices.Index(typeOptions, category)),
 	}
+}
+
+func longest(options []string) int {
+	n := 0
+	for _, o := range options {
+		n = max(n, len(o))
+	}
+	return n
 }
 
 func (m FilterModel) Init() tea.Cmd {
@@ -165,6 +187,7 @@ func (m FilterModel) handleKey(msg tea.KeyPressMsg) (handled bool, model FilterM
 		for i := range m.inputs {
 			m.inputs[i].Reset()
 		}
+		m.typeIdx = 0
 		m.severityIdx = 0
 		m.timeRangeIdx = 0
 		m.bookmarkedIdx = 0
@@ -201,6 +224,9 @@ func (m *FilterModel) handleOptionCycle(key string) bool {
 	}
 
 	switch m.activeField {
+	case filterFieldType:
+		m.typeIdx = wrapIndex(m.typeIdx, delta, len(m.typeOptions))
+		m.inputs[filterFieldType].SetValue(m.typeOptions[m.typeIdx])
 	case filterFieldSeverity:
 		m.severityIdx = wrapIndex(m.severityIdx, delta, len(severityOptions))
 		m.inputs[filterFieldSeverity].SetValue(severityOptions[m.severityIdx])
@@ -263,6 +289,9 @@ func (m FilterModel) buildFilter() (domain.QueryFilter, error) {
 	f.Session = m.inputs[filterFieldSession].Value()
 	f.TLD = m.inputs[filterFieldTLD].Value()
 
+	if err := m.applyType(&f); err != nil {
+		return domain.QueryFilter{}, err
+	}
 	if err := m.applyScoreMin(&f); err != nil {
 		return domain.QueryFilter{}, err
 	}
@@ -276,6 +305,18 @@ func (m FilterModel) buildFilter() (domain.QueryFilter, error) {
 	m.applyLiveOnly(&f)
 
 	return f, nil
+}
+
+func (m FilterModel) applyType(f *domain.QueryFilter) error {
+	v := strings.TrimSpace(m.inputs[filterFieldType].Value())
+	if v == "" {
+		return nil
+	}
+	if !slices.Contains(m.typeOptions, v) {
+		return fmt.Errorf("scam type must be one of the types the type bar lists, got %q", v)
+	}
+	f.Category = v
+	return nil
 }
 
 func (m FilterModel) applyScoreMin(f *domain.QueryFilter) error {
@@ -333,6 +374,16 @@ func (m FilterModel) applyLiveOnly(f *domain.QueryFilter) {
 	if m.inputs[filterFieldLiveOnly].Value() == "yes" {
 		f.LiveOnly = true
 	}
+}
+
+// Does:  Names a time range by its option, the inverse of parseTimeRange, or as a duration when no option matches.
+func formatTimeRange(d time.Duration) string {
+	for _, opt := range timeRangeOptions {
+		if opt != "" && parseTimeRange(opt) == d {
+			return opt
+		}
+	}
+	return d.String()
 }
 
 func parseTimeRange(s string) time.Duration {

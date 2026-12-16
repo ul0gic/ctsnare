@@ -26,6 +26,9 @@ type KeyMap struct {
 	DeselectAll   key.Binding
 	ConfirmDelete key.Binding
 	Pause         key.Binding
+	TypePick      key.Binding
+	TypePrev      key.Binding
+	TypeNext      key.Binding
 }
 
 func DefaultKeyMap() KeyMap {
@@ -68,7 +71,7 @@ func DefaultKeyMap() KeyMap {
 		),
 		Up: key.NewBinding(
 			key.WithKeys("up", "k"),
-			key.WithHelp("↑ or k", "up"),
+			key.WithHelp("↑ or k", "up; on Explorer's top row, into the type bar"),
 		),
 		Down: key.NewBinding(
 			key.WithKeys("down", "j"),
@@ -110,6 +113,18 @@ func DefaultKeyMap() KeyMap {
 			key.WithKeys("p"),
 			key.WithHelp("p", "pause/resume"),
 		),
+		TypePick: key.NewBinding(
+			key.WithKeys("1", "2", "3", "4", "5", "6", "7", "8", "9"),
+			key.WithHelp("1-9", "Explorer: pick a scam type from the type bar (1 is all)"),
+		),
+		TypePrev: key.NewBinding(
+			key.WithKeys("left", "h"),
+			key.WithHelp("← or h", "type bar: previous scam type"),
+		),
+		TypeNext: key.NewBinding(
+			key.WithKeys("right", "l"),
+			key.WithHelp("→ or l", "type bar: next scam type; ↓ or enter back to the table"),
+		),
 	}
 }
 
@@ -123,5 +138,6 @@ func (k KeyMap) FullHelp() [][]key.Binding {
 		{k.Tab, k.Search, k.Sort, k.Filter},
 		{k.Enter, k.Escape, k.Clear, k.Quit},
 		{k.Bookmark, k.Delete, k.SelectToggle, k.SelectAll, k.DeselectAll, k.ConfirmDelete},
+		{k.TypePick, k.TypePrev, k.TypeNext},
 	}
 }

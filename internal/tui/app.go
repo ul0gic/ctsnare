@@ -30,6 +30,8 @@ const (
 type Store interface {
 	domain.Store
 	domain.CampaignStore
+	domain.CategoryCounter
+	domain.CampaignTraitReader
 	link.Store
 }
 
@@ -255,6 +257,7 @@ func (m AppModel) drill(label string, f domain.QueryFilter) (tea.Model, tea.Cmd)
 	m.back = append(m.back, m.frame())
 	m.activeView = viewExplorer
 	m.detail = nil
+	m.explorer.barFocus = false
 	m.explorer.place = label
 	cmd := m.explorer.SetFilter(f)
 	m.syncTrail()
@@ -441,7 +444,7 @@ func (m AppModel) handleHelpKey(msg tea.KeyPressMsg) (handled bool, model tea.Mo
 }
 
 func (m AppModel) openFilterOverlay() AppModel {
-	f := NewFilterModel()
+	f := NewFilterModel(m.explorer.typeNames(), m.explorer.filter.Category)
 	f.width = m.width
 	f.height = m.height
 	m.filter = &f
@@ -460,6 +463,7 @@ func (m AppModel) handleTab() (handled bool, model tea.Model, cmd tea.Cmd) {
 	switch m.activeView {
 	case viewFeed:
 		m.activeView = viewExplorer
+		m.explorer.barFocus = false
 		// Why: A fresh load already reflects committed deletions, so the deleted-row guard starts empty.
 		m.explorer.loading = true
 		m.explorer.deletedSet = make(map[string]bool)

@@ -22,7 +22,12 @@ const (
 	keywordSidebarMin = 120
 	topKeywordsCount  = 10
 	sidebarPanelWidth = 26
+	feedKeywordWidth  = 22
+	feedIssuerWidth   = 15
 )
+
+// Why: The leading space, TIME (8), SEV (5), SC (2) and the spaces between them take 19 cells before DOMAIN.
+const feedLeadWidth = 19
 
 // Why: Each tick runs Update and View, so the clock stays current while no other message arrives.
 type discardTickMsg time.Time
@@ -170,9 +175,14 @@ func (m FeedModel) View() string {
 	)
 }
 
+// Why: The sidebar depends on the width alone, because the viewport is sized only on resize and must match the panel drawn.
+func (m FeedModel) hasSidebar() bool {
+	return m.width >= keywordSidebarMin
+}
+
 func (m FeedModel) feedContentWidth() int {
 	w := m.width - 2
-	if m.width >= keywordSidebarMin && len(m.topKeywords) > 0 {
+	if m.hasSidebar() {
 		w -= sidebarPanelWidth
 	}
 	if w < 20 {
@@ -181,13 +191,26 @@ func (m FeedModel) feedContentWidth() int {
 	return w
 }
 
+// Does:  Decides the columns a feed line shows, and gives DOMAIN every cell the others leave in the panel.
+func (m FeedModel) feedColumns() (domWidth int, showKeywords, showIssuer bool) {
+	showKeywords = m.width >= 80
+	showIssuer = m.width >= 100
+	used := feedLeadWidth
+	if showKeywords {
+		used += 1 + feedKeywordWidth
+	}
+	if showIssuer {
+		used += 1 + feedIssuerWidth
+	}
+	return max(1, m.feedContentWidth()-used), showKeywords, showIssuer
+}
+
 const feedTitle = "Live Feed ── every certificate name that scored, as it is issued ── open one from Explorer"
 
 func (m FeedModel) renderFeedPanel() string {
 	feedContent := m.viewport.View()
-	hasSidebar := m.width >= keywordSidebarMin && len(m.topKeywords) > 0
 
-	if hasSidebar {
+	if m.hasSidebar() {
 		feedPanelWidth := m.width - sidebarPanelWidth
 		feedBox := renderTitledPanel(feedTitle, feedContent, feedPanelWidth)
 
@@ -254,22 +277,18 @@ func (m FeedModel) renderHits() string {
 
 func (m FeedModel) renderHeaderLine() string {
 	headerStyle := StyleHelpDesc
-
-	domWidth := 35
-	if m.width >= 100 {
-		domWidth = 38
-	}
+	domWidth, showKeywords, showIssuer := m.feedColumns()
 
 	line := " " + headerStyle.Render(fmt.Sprintf("%-8s", "TIME")) +
 		" " + headerStyle.Render(fmt.Sprintf(" %-4s", "SEV")) +
 		" " + headerStyle.Render(fmt.Sprintf("%2s", "SC")) +
 		" " + headerStyle.Render(fmt.Sprintf("%-*s", domWidth, "DOMAIN"))
 
-	if m.width >= 80 {
-		line += " " + headerStyle.Render(fmt.Sprintf("%-22s", "KEYWORDS"))
+	if showKeywords {
+		line += " " + headerStyle.Render(fmt.Sprintf("%-*s", feedKeywordWidth, "KEYWORDS"))
 	}
-	if m.width >= 100 {
-		line += " " + headerStyle.Render(fmt.Sprintf("%-15s", "ISSUER"))
+	if showIssuer {
+		line += " " + headerStyle.Render(fmt.Sprintf("%-*s", feedIssuerWidth, "ISSUER"))
 	}
 
 	return line
@@ -285,11 +304,7 @@ func (m FeedModel) renderHitLine(hit domain.Hit) string {
 	sevTag := sevStyle.Render(fmt.Sprintf(" %-4s", sev))
 	score := sevStyle.Render(fmt.Sprintf("%2d", hit.Score))
 
-	domWidth := 35
-	if m.width >= 100 {
-		domWidth = 38
-	}
-
+	domWidth, showKeywords, showIssuer := m.feedColumns()
 	domainStr := truncate(hit.Domain, domWidth)
 	paddedDomain := fmt.Sprintf("%-*s", domWidth, domainStr)
 	domainRendered := sevStyle.Render(paddedDomain)
@@ -299,28 +314,25 @@ func (m FeedModel) renderHitLine(hit domain.Hit) string {
 
 	line := " " + ts + " " + sevTag + " " + score + " " + domainRendered
 
-	if m.width >= 80 {
+	if showKeywords {
 		kw := strings.Join(hit.Keywords, ",")
 		if kw == "" {
 			kw = "-"
 		}
-		kwWidth := 22
-		kw = truncate(kw, kwWidth)
-		kwRendered := fmt.Sprintf("%-*s", kwWidth, kw)
-		line += " " + kwRendered
+		line += " " + fmt.Sprintf("%-*s", feedKeywordWidth, truncate(kw, feedKeywordWidth))
 	}
 
-	if m.width >= 100 {
-		issuerWidth := 15
-		issuer := truncate(hit.IssuerCN, issuerWidth)
-		issuerRendered := fmt.Sprintf("%-*s", issuerWidth, issuer)
-		line += " " + issuerRendered
+	if showIssuer {
+		line += " " + fmt.Sprintf("%-*s", feedIssuerWidth, truncate(hit.IssuerCN, feedIssuerWidth))
 	}
 
 	return line
 }
 
 func (m FeedModel) renderSidebarContent() string {
+	if len(m.topKeywords) == 0 {
+		return StyleHelpDesc.Render(" waiting for hits")
+	}
 	var b strings.Builder
 	for i, kw := range m.topKeywords {
 		if i >= topKeywordsCount {

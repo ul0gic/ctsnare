@@ -1,4 +1,4 @@
-// Does:  Groups stored hits by shared resolved IP into clusters for the network view.
+// Does:  Groups stored hits by shared resolved IP into clusters for the network view, with each cluster's most common category.
 // Holds: Clusters are ordered by domain count and top score, both descending, then by IP; one hosted on a CDN edge is never returned.
 
 package storage
@@ -46,6 +46,7 @@ func (d *DB) NetworkClusters(ctx context.Context) ([]domain.NetworkCluster, erro
 				h.domain AS domain,
 				h.score AS score,
 				h.cert_not_before AS cert_not_before,
+				COALESCE(h.category, '') AS category,
 				MAX(h.is_live) AS is_live_max
 			FROM hits h, json_each(h.resolved_ips) je
 			WHERE je.value != ''
@@ -71,6 +72,15 @@ func (d *DB) NetworkClusters(ctx context.Context) ([]domain.NetworkCluster, erro
 			FROM m
 			WHERE ip IN (SELECT ip FROM cl)
 		),
+		cat AS (
+			SELECT
+				ip,
+				category,
+				ROW_NUMBER() OVER (PARTITION BY ip ORDER BY COUNT(*) DESC, category ASC) AS rn
+			FROM m
+			WHERE ip IN (SELECT ip FROM cl)
+			GROUP BY ip, category
+		),
 		sample AS (
 			SELECT ip, json_group_array(domain ORDER BY rn) AS domains
 			FROM ranked
@@ -95,9 +105,11 @@ func (d *DB) NetworkClusters(ctx context.Context) ([]domain.NetworkCluster, erro
 				)),
 				''
 			) AS provider,
-			sample.domains
+			sample.domains,
+			COALESCE(cat.category, '') AS category
 		FROM cl
 		JOIN sample ON sample.ip = cl.ip
+		LEFT JOIN cat ON cat.ip = cl.ip AND cat.rn = 1
 		ORDER BY cl.domain_count DESC, cl.max_score DESC, cl.ip ASC`
 
 	rows, err := d.db.QueryContext(ctx, query, minClusterSize, clusterSampleLimit)
@@ -115,13 +127,14 @@ func (d *DB) NetworkClusters(ctx context.Context) ([]domain.NetworkCluster, erro
 			liveCount  int
 			sampleJSON string
 		)
-		if err := rows.Scan(&c.IP, &c.DomainCount, &liveCount, &c.MaxScore, &firstStr, &lastStr, &c.HostingProvider, &sampleJSON); err != nil {
+		if err := rows.Scan(&c.IP, &c.DomainCount, &liveCount, &c.MaxScore, &firstStr, &lastStr, &c.HostingProvider, &sampleJSON, &c.Category); err != nil {
 			return nil, fmt.Errorf("scanning network cluster: %w", err)
 		}
 		if isCDNEdge(c.HostingProvider) {
 			continue
 		}
 		c.LiveCount = liveCount
+		c.Category = domainutil.CleanText(c.Category, domain.MaxTextRunes)
 		if firstStr != nil {
 			c.FirstSeen = parseTimestamp(*firstStr)
 		}

@@ -266,6 +266,48 @@ func (d *DB) ListCampaigns(ctx context.Context, f domain.CampaignFilter) ([]doma
 	return campaigns, nil
 }
 
+// Why: Ties go to the first category by name and the first name by order, so the same members always give the same traits.
+const campaignTraitsSQL = `
+	WITH counted AS (
+		SELECT campaign_id, COALESCE(category, '') AS category, COUNT(*) AS n
+		FROM hits WHERE campaign_id IS NOT NULL
+		GROUP BY campaign_id, category
+	),
+	top AS (
+		SELECT campaign_id, category, ROW_NUMBER() OVER (PARTITION BY campaign_id ORDER BY n DESC, category) AS rn
+		FROM counted
+	),
+	sample AS (
+		SELECT campaign_id, domain, ROW_NUMBER() OVER (PARTITION BY campaign_id ORDER BY score DESC, domain) AS rn
+		FROM hits WHERE campaign_id IS NOT NULL
+	)
+	SELECT top.campaign_id, top.category, sample.domain
+	FROM top JOIN sample ON sample.campaign_id = top.campaign_id AND sample.rn = 1
+	WHERE top.rn = 1`
+
+func (d *DB) CampaignTraits(ctx context.Context) ([]domain.CampaignTraits, error) {
+	rows, err := d.db.QueryContext(ctx, campaignTraitsSQL)
+	if err != nil {
+		return nil, fmt.Errorf("querying campaign traits: %w", err)
+	}
+	defer rows.Close()
+
+	var traits []domain.CampaignTraits
+	for rows.Next() {
+		var t domain.CampaignTraits
+		if err := rows.Scan(&t.ID, &t.Category, &t.Sample); err != nil {
+			return nil, fmt.Errorf("scanning campaign traits: %w", err)
+		}
+		t.Category = domainutil.CleanText(t.Category, domain.MaxTextRunes)
+		t.Sample = domainutil.CleanText(t.Sample, domain.MaxNameRunes)
+		traits = append(traits, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating campaign traits: %w", err)
+	}
+	return traits, nil
+}
+
 const campaignByIDSQL = `SELECT ` + campaignColumnsSQL + ` FROM campaigns c LEFT JOIN hits h ON h.campaign_id = c.id
 	WHERE c.id = ? GROUP BY c.id`
 

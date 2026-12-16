@@ -1,5 +1,5 @@
 // Does:  Lists shared-IP clusters of flagged domains and opens the explorer on the cluster under the cursor.
-// Holds: Rows are built for the columns shown, so every row has exactly one cell per column.
+// Holds: Every row has one cell per column of networkColumnSet; a narrow panel hides a column by its width, never by dropping its cell.
 
 package tui
 
@@ -15,7 +15,18 @@ import (
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
-const networkSampleMinWidth = 100
+// Why: The rows are built in this order by clusterToRow, so a column is hidden by its width and never removed.
+var networkColumnSet = []fitColumn{
+	{"IP", 17, 0},
+	{"Domains", 8, 0},
+	{"Live", 9, 0},
+	{"Provider", 14, 1},
+	{"Score", 6, 0},
+	{"Type", 12, 0},
+	{"Sample Domains", 40, 0},
+}
+
+const networkSampleColumn = 6
 
 type NetworkModel struct {
 	table    table.Model
@@ -25,12 +36,11 @@ type NetworkModel struct {
 	width    int
 	height   int
 	ready    bool
-	showSamp bool
 }
 
 func NewNetworkModel(store domain.Store) NetworkModel {
 	t := table.New(
-		table.WithColumns(networkTableColumns(false)),
+		table.WithColumns(fitColumns(networkColumnSet, networkSampleColumn, 0)),
 		table.WithFocused(true),
 		table.WithHeight(10),
 	)
@@ -59,8 +69,6 @@ func (m NetworkModel) Init() tea.Cmd {
 }
 
 func (m NetworkModel) Update(msg tea.Msg) (NetworkModel, tea.Cmd) {
-	var cmd tea.Cmd
-
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		return m.resize(msg), nil
@@ -72,8 +80,7 @@ func (m NetworkModel) Update(msg tea.Msg) (NetworkModel, tea.Cmd) {
 		return m.handleKey(msg)
 	}
 
-	m.table, cmd = m.table.Update(msg)
-	return m, cmd
+	return m.updateTable(msg)
 }
 
 func (m NetworkModel) resize(msg tea.WindowSizeMsg) NetworkModel {
@@ -85,12 +92,9 @@ func (m NetworkModel) resize(msg tea.WindowSizeMsg) NetworkModel {
 		tableHeight = 3
 	}
 
-	showSamp := m.width >= networkSampleMinWidth
-	if showSamp != m.showSamp {
-		m.showSamp = showSamp
-		m.table.SetColumns(networkTableColumns(showSamp))
-		m.table.SetRows(m.clustersToRows())
-	}
+	m.table.SetColumns(fitColumns(networkColumnSet, networkSampleColumn, m.width-2))
+	// Why: Rows carry palette colours, and a palette change reaches every view as a resize.
+	m.table.SetRows(m.clustersToRows())
 
 	m.table.SetWidth(m.width - 2)
 	m.table.SetHeight(tableHeight)
@@ -114,9 +118,7 @@ func (m NetworkModel) handleKey(msg tea.KeyPressMsg) (NetworkModel, tea.Cmd) {
 		return m, m.loadClustersCmd()
 	}
 
-	var cmd tea.Cmd
-	m.table, cmd = m.table.Update(msg)
-	return m, cmd
+	return m.updateTable(msg)
 }
 
 func (m NetworkModel) drillIntoCluster() (NetworkModel, tea.Cmd) {
@@ -191,45 +193,45 @@ func (m NetworkModel) renderHelpBar() string {
 	return " " + help
 }
 
-// Holds: Columns are in clusterToRow's cell order.
-func networkTableColumns(showSamp bool) []table.Column {
-	cols := []table.Column{
-		{Title: "IP", Width: 17},
-		{Title: "Domains", Width: 8},
-		{Title: "Live", Width: 6},
-		{Title: "Provider", Width: 14},
-		{Title: "Score", Width: 6},
+// Does:  Passes a message to the table, and redraws the rows when the highlight moved so only the highlighted row is plain.
+func (m NetworkModel) updateTable(msg tea.Msg) (NetworkModel, tea.Cmd) {
+	before := m.table.Cursor()
+	var cmd tea.Cmd
+	m.table, cmd = m.table.Update(msg)
+	if m.table.Cursor() != before {
+		m.table.SetRows(m.clustersToRows())
 	}
-	if showSamp {
-		cols = append(cols, table.Column{Title: "Sample Domains", Width: 40})
-	}
-	return cols
+	return m, cmd
 }
 
 func (m NetworkModel) clustersToRows() []table.Row {
+	cursor := m.table.Cursor()
 	rows := make([]table.Row, 0, len(m.clusters))
-	for _, c := range m.clusters {
-		rows = append(rows, m.clusterToRow(c))
+	for i, c := range m.clusters {
+		rows = append(rows, clusterToRow(c, i == cursor))
 	}
 	return rows
 }
 
-func (m NetworkModel) clusterToRow(c domain.NetworkCluster) table.Row {
-	provider := c.HostingProvider
-	if provider == "" {
-		provider = "-"
-	}
-	row := table.Row{
+func clusterToRow(c domain.NetworkCluster, plain bool) table.Row {
+	return table.Row{
 		c.IP,
 		strconv.Itoa(c.DomainCount),
-		fmt.Sprintf("%d/%d", c.LiveCount, c.DomainCount),
-		truncate(provider, 14),
-		strconv.Itoa(c.MaxScore),
+		paint(liveStyle(c.LiveCount), fmt.Sprintf("%d/%d", c.LiveCount, c.DomainCount), plain),
+		paint(providerStyle(c.HostingProvider), textOrDash(c.HostingProvider), plain),
+		paint(scoreStyle(c.MaxScore), strconv.Itoa(c.MaxScore), plain),
+		paint(StyleType, textOrDash(c.Category), plain),
+		strings.Join(c.SampleDomains, ", "),
 	}
-	if m.showSamp {
-		row = append(row, truncate(strings.Join(c.SampleDomains, ", "), 40))
+}
+
+// Does:  Picks dim for a hosting provider nothing names, and no colour otherwise.
+func providerStyle(provider string) lipgloss.Style {
+	// Why: Enrichment records unknown when it resolved the name but no rule names the host.
+	if provider == "" || provider == "unknown" {
+		return StyleHelpDesc
 	}
-	return row
+	return lipgloss.NewStyle()
 }
 
 func (m NetworkModel) loadClustersCmd() tea.Cmd {
