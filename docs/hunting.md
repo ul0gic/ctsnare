@@ -1,7 +1,5 @@
 # Hunting
 
-Run the watcher, pick a scam type, and read what it stored.
-
 ## Watching
 
 ```bash

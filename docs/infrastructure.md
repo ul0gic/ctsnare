@@ -1,7 +1,5 @@
 # Infrastructure
 
-Map hits to hosting networks and score bad neighbourhoods.
-
 ## Hosting networks and neighbourhoods
 
 `ctsnare net update` downloads the iptoasn.com address-to-network table with one `GET` and installs it beside the database; `net update --file <path>` installs a copy you already have and makes no request. With a table installed, each probed hit gets the fact `asn:AS<n>`. Nothing updates the table but `net update`; `net status` reports it stale after 30 days, and `net lookup <address>` answers from it offline.

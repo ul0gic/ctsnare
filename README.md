@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/ul0gic/ctsnare?include_prereleases)](https://github.com/ul0gic/ctsnare/releases)
 
-ctsnare watches Certificate Transparency logs for scam sites while they are being set up. It scores every name on each new certificate, stores the ones that match a scam type, groups names issued together into campaigns, and shows it all in a terminal UI. One binary, no account, no API key.
+ctsnare watches Certificate Transparency logs for scam sites while they are being set up. It scores every name on each new certificate, stores the ones that match a scam type, groups names issued together into campaigns, and shows it all in a terminal UI. It is one binary that reads the logs directly and needs no account or API key.
 
 | | |
 |---|---|
@@ -14,7 +14,7 @@ ctsnare watches Certificate Transparency logs for scam sites while they are bein
 | [![Network](docs/screenshots/network.png)](docs/screenshots/network.png) | [![Campaigns](docs/screenshots/campaigns.png)](docs/screenshots/campaigns.png) |
 | **Network**: sites that share an address | **Campaigns**: bursts of similar names |
 
-A hit is a lead to check, not a verdict. [SECURITY.md](SECURITY.md) lists every request ctsnare makes.
+A hit is a lead for a person to check: ctsnare does not verify the logs it reads, and a campaign can be coincidence. [SECURITY.md](SECURITY.md) lists every request ctsnare makes.
 
 ## Install
 

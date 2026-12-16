@@ -1,7 +1,5 @@
 # Campaigns and links
 
-Group names issued together and join hits that share infrastructure.
-
 ## Campaigns
 
 A campaign is a lead, not an attribution: names issued together that share an issuer organization, a top-level label and a label shape. ctsnare groups stored hits whose certificates were issued at most `gap` apart (default 2 minutes, one to the next) and that cover at least `min_size` registrable domains (default 8). The shape describes the first label of the registrable domain: its class (`alpha`, `digit`, `alnum`, `hyph` for one with a hyphen, `idn` for punycode) and its length, so `sk3fmg.cc` has shape `alnum:6` and suffix `cc`. Issue time is the certificate's notBefore, or the time the log accepted it when the certificate authority stamps only the day.

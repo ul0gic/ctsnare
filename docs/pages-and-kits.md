@@ -1,7 +1,5 @@
 # Probing, pages and kits
 
-Check which hits answer, save their pages, and match kit rules.
-
 ## Probing and fingerprints
 
 Unless `--no-enrich` is set, each new stored hit is probed once: DNS addresses, a hosting provider from known address ranges or reverse DNS, and an HTTP `HEAD` to `https://<name>/`, then `http://<name>/`. Any HTTP answer, 4xx and 5xx included, marks the hit live. At most 5 probes start per second; when 1,000 names are waiting, new ones are not probed. A probe connects directly only to public addresses, judged on every address tried and every redirect hop. A probe asks `https://<name>/` and, only when that gave no answer, `http://<name>/`; each of the two, and each fingerprint read, is at most three requests, redirects included.

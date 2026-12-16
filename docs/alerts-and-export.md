@@ -1,7 +1,5 @@
 # Alerts, reports and export
 
-Send new hits somewhere, write a report, and export intel for other tools.
-
 ## Alerts
 
 Nothing is sent until the config file names a sink. Three events exist:
