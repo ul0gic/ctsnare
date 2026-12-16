@@ -1,17 +1,21 @@
+// Does:  Scores registered labels within a small edit distance of a brand keyword as typosquats.
+// Holds: A brand shorter than typoMinLenDist1 bytes, or present as a substring, is never reported as a typosquat.
+
 package scoring
 
 import "strings"
 
 const typosquatPoints = 3
 
-// Short brands tolerate one edit to limit false positives; longer brands absorb two.
+// Why: Short brands allow one edit to limit false positives; longer brands absorb two.
 const (
 	typoMinLenDist1 = 5
 	typoMinLenDist2 = 8
 )
 
-// scoreTyposquat reports brand keywords within an edit-distance window of a
-// registered label (not already an exact substring), prefixed "~" to flag fuzziness.
+// Why: A DNS label is at most 63 octets (RFC 1035 section 2.3.4); a brand within two edits of one fits these rows.
+const dlStackBrandLen = 63 + 2
+
 func scoreTyposquat(domainName string, brand []string) (matched []string) {
 	if len(brand) == 0 {
 		return nil
@@ -25,7 +29,7 @@ func scoreTyposquat(domainName string, brand []string) (matched []string) {
 		if len(lkw) < typoMinLenDist1 {
 			continue
 		}
-		// Exact substring is a literal keyword hit, already scored elsewhere.
+		// Why: An exact substring is already scored as a literal keyword hit.
 		if strings.Contains(lower, lkw) {
 			continue
 		}
@@ -53,10 +57,9 @@ func allowedDistance(brandLen int) int {
 	}
 }
 
-// labelNearBrand reports whether any registered label is within maxDist edits of brand.
 func labelNearBrand(registered, brand string, maxDist int) bool {
 	bl := len(brand)
-	for _, label := range strings.Split(registered, ".") {
+	for label := range strings.SplitSeq(registered, ".") {
 		if label == "" {
 			continue
 		}
@@ -70,8 +73,7 @@ func labelNearBrand(registered, brand string, maxDist int) bool {
 	return false
 }
 
-// damerauLevenshtein returns the optimal-string-alignment distance between a and b,
-// bailing out with maxDist+1 once a row's best exceeds maxDist.
+// Does:  Returns the optimal-string-alignment distance, cut short at maxDist+1 once a whole row exceeds maxDist.
 func damerauLevenshtein(a, b string, maxDist int) int {
 	la, lb := len(a), len(b)
 	if la == 0 {
@@ -81,11 +83,14 @@ func damerauLevenshtein(a, b string, maxDist int) int {
 		return la
 	}
 
-	// prev2 = row i-2, prev = row i-1, cur = row i: one backing slice, three views.
-	buf := make([]int, 3*(lb+1))
+	var stack [3 * (dlStackBrandLen + 1)]int
+	buf := stack[:]
+	if lb > dlStackBrandLen {
+		buf = make([]int, 3*(lb+1))
+	}
 	prev2 := buf[:lb+1]
 	prev := buf[lb+1 : 2*(lb+1)]
-	cur := buf[2*(lb+1):]
+	cur := buf[2*(lb+1) : 3*(lb+1)]
 
 	for j := 0; j <= lb; j++ {
 		prev[j] = j

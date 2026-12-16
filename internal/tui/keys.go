@@ -1,8 +1,10 @@
+// Does:  Defines the TUI's key bindings and the groups the help overlay lists.
+// Holds: Every help label names a key its view handles, even where the view matches the key by name.
+
 package tui
 
-import "github.com/charmbracelet/bubbles/key"
+import "charm.land/bubbles/v2/key"
 
-// KeyMap defines all key bindings for the TUI application.
 type KeyMap struct {
 	Quit          key.Binding
 	Tab           key.Binding
@@ -25,9 +27,11 @@ type KeyMap struct {
 	ConfirmDelete key.Binding
 	Pause         key.Binding
 	NetworkDrill  key.Binding
+	CampaignDrill key.Binding
+	LinkMove      key.Binding
+	LinkPivot     key.Binding
 }
 
-// DefaultKeyMap returns the default key bindings for the application.
 func DefaultKeyMap() KeyMap {
 	return KeyMap{
 		Quit: key.NewBinding(
@@ -36,7 +40,7 @@ func DefaultKeyMap() KeyMap {
 		),
 		Tab: key.NewBinding(
 			key.WithKeys("tab"),
-			key.WithHelp("tab", "cycle views: feed → explorer → network"),
+			key.WithHelp("tab", "cycle the four views"),
 		),
 		Search: key.NewBinding(
 			key.WithKeys("/"),
@@ -91,7 +95,7 @@ func DefaultKeyMap() KeyMap {
 			key.WithHelp("d", "delete"),
 		),
 		SelectToggle: key.NewBinding(
-			key.WithKeys(" "),
+			key.WithKeys("space"),
 			key.WithHelp("space", "select"),
 		),
 		SelectAll: key.NewBinding(
@@ -114,21 +118,31 @@ func DefaultKeyMap() KeyMap {
 			key.WithKeys("enter"),
 			key.WithHelp("enter", "network: list a cluster's domains"),
 		),
+		CampaignDrill: key.NewBinding(
+			key.WithKeys("enter"),
+			key.WithHelp("enter", "campaigns: list a campaign's hits"),
+		),
+		LinkMove: key.NewBinding(
+			key.WithKeys("n", "N"),
+			key.WithHelp("n/N", "detail: next/previous link"),
+		),
+		LinkPivot: key.NewBinding(
+			key.WithKeys("enter"),
+			key.WithHelp("enter", "detail: list a link's hits"),
+		),
 	}
 }
 
-// ShortHelp returns the key bindings shown in the compact help view.
 func (k KeyMap) ShortHelp() []key.Binding {
 	return []key.Binding{k.Quit, k.Tab, k.Bookmark, k.Help}
 }
 
-// FullHelp returns the key bindings shown in the expanded help view.
 func (k KeyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Up, k.Down, k.PageUp, k.PageDown},
 		{k.Tab, k.Search, k.Sort, k.Filter},
 		{k.Enter, k.Escape, k.Clear, k.Quit},
 		{k.Bookmark, k.Delete, k.SelectToggle, k.SelectAll, k.DeselectAll, k.ConfirmDelete},
-		{k.NetworkDrill},
+		{k.NetworkDrill, k.CampaignDrill, k.LinkMove, k.LinkPivot},
 	}
 }

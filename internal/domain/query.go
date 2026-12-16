@@ -1,23 +1,20 @@
+// Does:  Defines the hit query filter and the aggregate statistics of stored hits.
+// Holds: A zero value in any QueryFilter field means no filter on it, and the set fields combine with AND.
+
 package domain
 
 import "time"
 
-// QueryFilter defines hit query criteria. Zero values mean no filter on that
-// field; fields combine with AND.
 type QueryFilter struct {
-	// Matched unescaped against the keywords JSON text, so LIKE wildcards (% _)
-	// and JSON punctuation in the value are treated literally.
+	// Does:  Matches a case-insensitive substring of the stored keywords JSON, where % and _ act as LIKE wildcards.
 	Keyword string
 
 	ScoreMin int
 
-	// "HIGH", "MED", or "LOW".
 	Severity string
 
-	// Hits created within this duration before now.
 	Since time.Duration
 
-	// Leading dot optional — both ".xyz" and "xyz" are accepted.
 	TLD string
 
 	Session string
@@ -26,63 +23,65 @@ type QueryFilter struct {
 
 	Offset int
 
-	// "domain", "score", "severity", "session", "created_at", "updated_at",
-	// "ct_log", "profile"; unrecognized values fall back to "created_at".
+	// Does:  Names a hit column to sort by; an unknown name sorts by created_at.
 	SortBy string
 
-	// "ASC" or "DESC" (case-insensitive); any other value defaults to "DESC".
+	// Does:  Holds ASC or DESC in any case; any other value sorts descending.
 	SortDir string
 
-	// Tri-state: nil no filter, true only bookmarked, false only non-bookmarked.
+	// Does:  Holds nil for no filter, true for bookmarked hits only, false for the rest only.
 	Bookmarked *bool
 
 	LiveOnly bool
 
-	// Exact match on base_domain; used for subdomain drill-down.
 	BaseDomain string
 
-	// AND semantics; each key matched as a quoted JSON element so it can't
-	// substring-match another key.
+	// Does:  Keeps hits holding every listed signal, each matched as a whole quoted JSON element.
 	Signals []string
 
-	// Exact match on category (e.g. "phishing", "hosted-abuse").
 	Category string
 
-	// Case-insensitive substring of issuer or issuer_cn.
+	// Does:  Matches a case-insensitive substring of the issuer organization or its CN.
 	Issuer string
 
-	// Case-insensitive substring of hosting_provider.
+	// Does:  Matches a case-insensitive substring of the hosting provider.
 	Provider string
 
-	// Matches brand in any form: exact ("name"), typosquat ("~name"), homoglyph ("*name").
+	// Does:  Matches a brand in any recorded form: exact, typosquat (~name) or confusable (*name).
 	Brand string
 
-	// Apex-plus-subdomain match (domain == Domain OR subdomain of Domain), value
-	// normalized first. Mirrors domainutil.MatchesTrackTarget; a parity test guards drift.
+	// Does:  Matches the normalized name and every subdomain of it, as domainutil.MatchesTrackTarget does.
 	Domain string
 
-	// Exact element match on resolved_ips via json_each, so a partial IP can't
-	// match a longer address; pivots a cluster to its co-hosted domains.
+	// Does:  Matches one whole address among the resolved IPs, never part of a longer one.
 	SharedIP string
+
+	CampaignID int64
+
+	FaviconSHA256 string
+
+	// Does:  Keeps only hits carrying this fact, common or not; FactKind and FactValue are set together or both left empty.
+	FactKind string
+
+	FactValue string
+
+	// Does:  Keeps only hits whose cloak verdict is neither empty nor same.
+	Cloaked bool
 }
 
-// DBStats contains aggregate statistics about stored hits.
 type DBStats struct {
 	TotalHits int
 
 	BySeverity map[Severity]int
 
-	// Sorted by count descending.
+	// Does:  Holds keywords by match count, highest first.
 	TopKeywords []KeywordCount
 
-	// Zero if no hits are stored.
 	FirstHit time.Time
 
-	// Zero if no hits are stored.
 	LastHit time.Time
 }
 
-// KeywordCount tracks how many times a keyword has been matched across stored hits.
 type KeywordCount struct {
 	Keyword string
 

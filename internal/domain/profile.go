@@ -1,21 +1,21 @@
+// Does:  Defines a keyword profile, built in or read from a TOML section of the config file.
+// Holds: Every list is optional, so a custom profile written before a list existed still loads and scores.
+
 package domain
 
-// Profile is a keyword profile for domain scoring, loaded from built-in
-// definitions or user-defined TOML config sections.
 type Profile struct {
 	Name string `toml:"name"`
 
-	// Generic tier: case-insensitive substring match, +1 point each.
+	// Does:  Holds the generic terms, matched as case-insensitive substrings and weighted below brands.
 	Keywords []string `toml:"keywords"`
 
-	// High-precision brand tier: +3 points each, feeds typosquat/short-lived-cert
-	// heuristics. Optional and additive — pre-existing custom profiles still work.
+	// Does:  Holds brand names, weighted above Keywords and the only names the typosquat check compares against.
 	BrandKeywords []string `toml:"brand_keywords"`
 
-	// Include the leading dot (e.g. ".xyz"); each gives a +1 bonus.
+	// Does:  Holds TLDs with their leading dot, such as .xyz.
 	SuspiciousTLDs []string `toml:"suspicious_tlds"`
 
-	// Matching domains score zero regardless of keywords; filters infrastructure noise.
+	// Does:  Holds suffixes whose names score zero whatever keywords they hold.
 	SkipSuffixes []string `toml:"skip_suffixes"`
 
 	Description string `toml:"description"`

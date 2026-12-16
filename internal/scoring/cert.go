@@ -1,3 +1,6 @@
+// Does:  Scores certificate signals: a large SAN set, and a short-lived or free-CA certificate behind a brand hit.
+// Holds: A zero CertMeta adds no points, and short-lived plus free-CA points never exceed certIssuerCap.
+
 package scoring
 
 import (
@@ -12,7 +15,7 @@ const (
 	certSANPoints     = 1
 	certShortLived    = 1
 	certFreeCAPoints  = 1
-	// Short-lived and free-CA both describe free-CA abuse; cap the pair to avoid double-counting.
+	// Why: Short-lived and free-CA describe the same free-CA abuse, so their points share one cap.
 	certIssuerCap = 2
 )
 
@@ -24,8 +27,6 @@ var freeCASubstrings = []string{
 	"google trust services",
 }
 
-// scoreCertSignals adds SAN-count, short-lived-brand, and free-CA-brand signals.
-// The latter two are capped jointly at certIssuerCap; a zero CertMeta contributes nothing.
 func (e *Engine) scoreCertSignals(acc *accumulator, cert domain.CertMeta, brandHit bool) {
 	if cert.SANCount >= largeSANCount {
 		acc.addSignal(certSANPoints, SignalSANCount)
@@ -49,7 +50,6 @@ func (e *Engine) scoreCertSignals(acc *accumulator, cert domain.CertMeta, brandH
 		issuerContribution = certIssuerCap
 	}
 
-	// Points go to short-lived first, then free-CA, but both signals are recorded if they fired.
 	remaining := issuerContribution
 	if shortLived {
 		give := min2(certShortLived, remaining)

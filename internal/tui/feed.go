@@ -1,3 +1,6 @@
+// Does:  Streams new hits into a scrolling live feed with a stats bar and a top-keywords sidebar.
+// Holds: The feed lists at most maxFeedHits hits, newest first, and its list does not change while paused.
+
 package tui
 
 import (
@@ -7,28 +10,27 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
 const (
 	maxFeedHits       = 500
-	keywordSidebarMin = 120 // sidebar panel appears at 120+ cols
+	keywordSidebarMin = 120
 	topKeywordsCount  = 10
-	sidebarPanelWidth = 26 // including panel borders
+	sidebarPanelWidth = 26
 )
 
-// discardTickMsg fires periodically to keep the TUI responsive.
+// Why: Each tick runs Update and View, so the clock stays current while no other message arrives.
 type discardTickMsg time.Time
 
-// FeedModel displays a live scrollable feed of domain hits from CT log polling.
 type FeedModel struct {
 	hits         []domain.Hit
 	discardCount int64
-	lowCount     int64 // LOW-scored hits filtered from display
+	lowCount     int64
 	viewport     viewport.Model
 	stats        PollStats
 	topKeywords  []domain.KeywordCount
@@ -37,11 +39,10 @@ type FeedModel struct {
 	width        int
 	height       int
 	ready        bool
-	autoScroll   bool // true when viewport tracks newest entries (top)
-	paused       bool // when true, new hits are counted but not added to display
+	autoScroll   bool
+	paused       bool
 }
 
-// NewFeedModel creates a new live feed view.
 func NewFeedModel(profile string) FeedModel {
 	return FeedModel{
 		hits:        make([]domain.Hit, 0, maxFeedHits),
@@ -77,53 +78,50 @@ func (m FeedModel) Update(msg tea.Msg) (FeedModel, tea.Cmd) {
 		m.stats = msg.Stats
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if key.Matches(msg, m.keys.Pause) {
 			m.paused = !m.paused
 			return m, nil
 		}
 		if m.ready {
 			m.viewport, cmd = m.viewport.Update(msg)
-			// Auto-scroll tracks the top; scrolling away from it pauses tracking.
-			m.autoScroll = m.viewport.YOffset == 0
+			m.autoScroll = m.viewport.YOffset() == 0
 		}
 		return m, cmd
 	}
 
 	if m.ready {
 		m.viewport, cmd = m.viewport.Update(msg)
-		m.autoScroll = m.viewport.YOffset == 0
+		m.autoScroll = m.viewport.YOffset() == 0
 	}
 	return m, cmd
 }
 
-// resize recomputes the feed viewport dimensions for a new terminal size,
-// creating the viewport on first sizing.
 func (m FeedModel) resize(msg tea.WindowSizeMsg) FeedModel {
 	m.width = msg.Width
 	m.height = msg.Height
-	// Layout: tabBar(3) + feedPanel(top+bottom border = 2) + statsPanel(3) + helpBar(1) = 9 lines of chrome
+	// Why: Tab bar (3), feed panel borders (2), stats panel (3) and help bar (1) take 9 rows.
 	contentHeight := m.height - 9
 	if contentHeight < 1 {
 		contentHeight = 1
 	}
 	contentWidth := m.feedContentWidth()
 	if !m.ready {
-		m.viewport = viewport.New(contentWidth, contentHeight)
+		m.viewport = viewport.New(viewport.WithWidth(contentWidth), viewport.WithHeight(contentHeight))
 		m.viewport.MouseWheelEnabled = true
+		// Why: Bubbles viewports pan wide lines on h, l, Left and Right by default; this view never pans.
+		m.viewport.SetHorizontalStep(0)
 		m.ready = true
 	} else {
-		m.viewport.Width = contentWidth
-		m.viewport.Height = contentHeight
+		m.viewport.SetWidth(contentWidth)
+		m.viewport.SetHeight(contentHeight)
 	}
 	m.viewport.SetContent(m.renderHits())
 	return m
 }
 
-// addHit incorporates a new hit into the feed, filtering low-scored noise,
-// updating keyword counts, and refreshing the viewport unless paused.
 func (m FeedModel) addHit(hit domain.Hit) FeedModel {
-	// Filter LOW-scored hits from the feed — they're heuristic-only noise.
+	// Why: Scores under 4 are heuristic-only noise, so such hits are counted, not listed.
 	if hit.Score < 4 {
 		m.lowCount++
 		return m
@@ -172,9 +170,7 @@ func (m FeedModel) View() string {
 	)
 }
 
-// feedContentWidth returns the width available for the viewport content inside the feed panel.
 func (m FeedModel) feedContentWidth() int {
-	// Subtract 2 for the panel's left+right border chars.
 	w := m.width - 2
 	if m.width >= keywordSidebarMin && len(m.topKeywords) > 0 {
 		w -= sidebarPanelWidth
@@ -185,8 +181,6 @@ func (m FeedModel) feedContentWidth() int {
 	return w
 }
 
-// renderFeedPanel renders the feed viewport wrapped in a titled panel,
-// with an optional sidebar panel at 120+ columns.
 func (m FeedModel) renderFeedPanel() string {
 	feedContent := m.viewport.View()
 	hasSidebar := m.width >= keywordSidebarMin && len(m.topKeywords) > 0
@@ -204,7 +198,6 @@ func (m FeedModel) renderFeedPanel() string {
 	return renderTitledPanel("Live Feed", feedContent, m.width)
 }
 
-// renderStatsPanel renders the stats bar wrapped in a titled panel.
 func (m FeedModel) renderStatsPanel() string {
 	scanned := StyleHelpDesc.Render("Scanned ") + lipgloss.NewStyle().Foreground(colorLowSeverity).Render(formatNumber(m.stats.CertsScanned))
 	hits := StyleHelpDesc.Render("  Hits ") + lipgloss.NewStyle().Foreground(colorMedSeverity).Render(strconv.FormatInt(m.stats.HitsFound, 10))
@@ -286,7 +279,7 @@ func (m FeedModel) renderHitLine(hit domain.Hit) string {
 	sev := string(hit.Severity)
 	sevStyle := SeverityStyle(sev)
 
-	// Pad plain text to fixed widths BEFORE applying ANSI styles.
+	// Why: fmt pads by character count, so padding comes before the style adds escape codes.
 	sevTag := sevStyle.Render(fmt.Sprintf(" %-4s", sev))
 	score := sevStyle.Render(fmt.Sprintf("%2d", hit.Score))
 
@@ -325,7 +318,6 @@ func (m FeedModel) renderHitLine(hit domain.Hit) string {
 	return line
 }
 
-// renderSidebarContent renders the keyword list content (without panel wrapping).
 func (m FeedModel) renderSidebarContent() string {
 	var b strings.Builder
 	for i, kw := range m.topKeywords {
@@ -341,14 +333,12 @@ func (m FeedModel) renderSidebarContent() string {
 	return b.String()
 }
 
-// tickDiscards returns a command that fires a discard tick after 500ms.
 func tickDiscards() tea.Cmd {
 	return tea.Tick(500*time.Millisecond, func(t time.Time) tea.Msg {
 		return discardTickMsg(t)
 	})
 }
 
-// prependHit adds a hit to the front of the slice, maintaining the max capacity.
 func prependHit(hits []domain.Hit, hit domain.Hit, maxSize int) []domain.Hit {
 	hits = append([]domain.Hit{hit}, hits...)
 	if len(hits) > maxSize {
@@ -357,7 +347,6 @@ func prependHit(hits []domain.Hit, hit domain.Hit, maxSize int) []domain.Hit {
 	return hits
 }
 
-// updateKeywordCounts updates the running keyword frequency counts.
 func updateKeywordCounts(counts []domain.KeywordCount, keywords []string) []domain.KeywordCount {
 	freq := make(map[string]int, len(counts))
 	for _, kc := range counts {

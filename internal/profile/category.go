@@ -1,9 +1,10 @@
+// Does:  Maps each built-in keyword to the category of the profile it comes from.
+// Holds: A keyword in several profiles keeps the first category registered: crypto, then phishing, then ai.
+
 package profile
 
 import "strings"
 
-// CategoryKeywords maps lowercased keyword -> built-in bucket for best-effort hit
-// attribution; on overlap the first registered profile (crypto, then phishing, then ai) wins.
 func CategoryKeywords() map[string]string {
 	m := make(map[string]string)
 	register := func(category string, keywords ...[]string) {

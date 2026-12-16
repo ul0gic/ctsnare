@@ -1,3 +1,6 @@
+// Does:  Resolves a name's addresses, names its hosting provider from known ranges or reverse DNS, and asks its registrable domain's nameservers.
+// Holds: The address lookup and any reverse lookups share one dnsTimeout deadline, and the nameserver question has its own.
+
 package enrichment
 
 import (
@@ -5,12 +8,13 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"github.com/ul0gic/ctsnare/internal/domainutil"
 )
 
 const dnsTimeout = 3 * time.Second
 
-// knownCIDRs holds a representative subset of provider ranges, enough for
-// common CDN/cloud detection.
+// Why: A sample of each provider's ranges is enough to name common CDN and cloud hosts; misses fall back to reverse DNS.
 var knownCIDRs = map[string][]string{
 	"cloudflare": {
 		"104.16.0.0/12",
@@ -34,7 +38,6 @@ var knownCIDRs = map[string][]string{
 	},
 }
 
-// parsedCIDRs is the compiled form of knownCIDRs, built at init time.
 var parsedCIDRs map[string][]*net.IPNet
 
 func init() {
@@ -44,7 +47,6 @@ func init() {
 		for _, cidr := range cidrs {
 			_, ipNet, err := net.ParseCIDR(cidr)
 			if err != nil {
-				// Static-table typo is a programming error, not a runtime condition.
 				panic("invalid CIDR in knownCIDRs: " + cidr + ": " + err.Error())
 			}
 			nets = append(nets, ipNet)
@@ -65,8 +67,6 @@ var reverseDNSPatterns = map[string]string{
 	"digitalocean.com":  "digitalocean",
 }
 
-// ResolveDomain looks up A/AAAA records and detects the provider via CIDR or
-// reverse DNS; provider is "unknown" when undetected.
 func ResolveDomain(ctx context.Context, domainName string) (ips []string, provider string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, dnsTimeout)
 	defer cancel()
@@ -78,7 +78,7 @@ func ResolveDomain(ctx context.Context, domainName string) (ips []string, provid
 
 	ips = addrs
 
-	// CIDR match first -- faster and more reliable than a PTR lookup.
+	// Why: A range match needs no extra lookup and, unlike a PTR name, is not chosen by whoever runs the address.
 	if p := matchCIDR(addrs); p != "" {
 		return ips, p, nil
 	}
@@ -107,8 +107,6 @@ func matchCIDR(addrs []string) string {
 	return ""
 }
 
-// matchReverseDNS does a PTR lookup on the first resolvable IP and checks
-// the result against known reverse DNS patterns.
 func matchReverseDNS(ctx context.Context, addrs []string) string {
 	for _, addr := range addrs {
 		names, err := net.DefaultResolver.LookupAddr(ctx, addr)
@@ -123,8 +121,26 @@ func matchReverseDNS(ctx context.Context, addrs []string) string {
 				}
 			}
 		}
-		// Only check the first IP that resolves to avoid slow cascading lookups.
+		// Why: The first address with PTR names decides, so later addresses of a many-address host cost no reverse lookup.
 		break
 	}
 	return ""
+}
+
+// Does:  Asks one NS question for the name's registrable domain and keeps each answer only as a normalized host name; a failure gives none.
+func lookupNameservers(ctx context.Context, domainName string) []string {
+	ctx, cancel := context.WithTimeout(ctx, dnsTimeout)
+	defer cancel()
+	records, err := net.DefaultResolver.LookupNS(ctx, domainutil.BaseDomain(domainName))
+	if err != nil {
+		return nil
+	}
+	hosts := make([]string, 0, len(records))
+	for _, r := range records {
+		host, ok := domainutil.NormalizeHostname(r.Host)
+		if ok && !strings.HasPrefix(host, "*.") {
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts
 }

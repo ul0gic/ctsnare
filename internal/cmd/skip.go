@@ -1,3 +1,6 @@
+// Does:  Defines the skip command and resolves and loads the config file every command reads.
+// Holds: Every command reads the --config file, else the default path, so no command silently ignores the user's file.
+
 package cmd
 
 import (
@@ -106,18 +109,26 @@ func init() {
 	rootCmd.AddCommand(skipCmd)
 }
 
-// skipConfigPath returns the config file path to use for skip commands.
-// Prefers --config flag, falls back to DefaultConfigPath.
-func skipConfigPath() string {
+func configPath() string {
 	if cfgFile != "" {
 		return cfgFile
 	}
 	return config.DefaultConfigPath()
 }
 
-// runSkipList displays the effective skip list grouped by category.
+func loadConfig() (*config.Config, error) {
+	cfg, err := config.Load(configPath())
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range cfg.Warnings {
+		fmt.Fprintln(os.Stderr, "warning: "+w)
+	}
+	return cfg, nil
+}
+
 func runSkipList(_ *cobra.Command, _ []string) error {
-	path := skipConfigPath()
+	path := configPath()
 	overrides, err := config.LoadSkipOverrides(path)
 	if err != nil {
 		return fmt.Errorf("loading skip overrides: %w", err)
@@ -160,8 +171,6 @@ func runSkipList(_ *cobra.Command, _ []string) error {
 		fmt.Println()
 	}
 
-	// Watched platforms aren't skipped — their tenant labels are scored instead
-	// (brand-on-platform phishing); surfaced here for a complete skip picture.
 	fmt.Printf("Watched platforms (tenant-scored, not skipped): %d\n", len(profile.WatchPlatformSuffixes))
 	for _, s := range profile.WatchPlatformSuffixes {
 		fmt.Printf("  %s [watch]\n", s)
@@ -172,9 +181,8 @@ func runSkipList(_ *cobra.Command, _ []string) error {
 	return nil
 }
 
-// runSkipAdd adds domains to the user additions list.
 func runSkipAdd(_ *cobra.Command, args []string) error {
-	path := skipConfigPath()
+	path := configPath()
 	overrides, err := config.LoadSkipOverrides(path)
 	if err != nil {
 		return fmt.Errorf("loading skip overrides: %w", err)
@@ -201,7 +209,7 @@ func runSkipAdd(_ *cobra.Command, args []string) error {
 			continue
 		}
 
-		// Re-adding a previously un-skipped global undoes that removal.
+		// Why: A name in removals is an un-skipped global, so adding it back clears that removal and skips it again.
 		overrides.Removals = removeFromSlice(overrides.Removals, domain)
 
 		overrides.Additions = append(overrides.Additions, domain)
@@ -221,9 +229,8 @@ func runSkipAdd(_ *cobra.Command, args []string) error {
 	return nil
 }
 
-// runSkipRemove removes domains from the skip list.
 func runSkipRemove(_ *cobra.Command, args []string) error {
-	path := skipConfigPath()
+	path := configPath()
 	overrides, err := config.LoadSkipOverrides(path)
 	if err != nil {
 		return fmt.Errorf("loading skip overrides: %w", err)
@@ -248,7 +255,7 @@ func runSkipRemove(_ *cobra.Command, args []string) error {
 			continue
 		}
 
-		// A global can't be deleted, only un-skipped by adding it to removals.
+		// Why: A global is built in and cannot be deleted, so removing one records it in removals instead.
 		if _, isGlobal := globalsSet[domain]; isGlobal {
 			removalsSet := toSet(overrides.Removals)
 			if _, already := removalsSet[domain]; already {
@@ -275,10 +282,9 @@ func runSkipRemove(_ *cobra.Command, args []string) error {
 	return nil
 }
 
-// runSkipReset clears all user overrides.
 func runSkipReset(_ *cobra.Command, _ []string) error {
 	if !skipResetConfirm {
-		path := skipConfigPath()
+		path := configPath()
 		overrides, err := config.LoadSkipOverrides(path)
 		if err != nil {
 			return fmt.Errorf("loading skip overrides: %w", err)
@@ -291,7 +297,7 @@ func runSkipReset(_ *cobra.Command, _ []string) error {
 		return nil
 	}
 
-	path := skipConfigPath()
+	path := configPath()
 	empty := config.SkipOverrides{
 		Additions: []string{},
 		Removals:  []string{},
@@ -305,8 +311,6 @@ func runSkipReset(_ *cobra.Command, _ []string) error {
 	return nil
 }
 
-// validateDomain checks that a string looks like a valid domain suffix.
-// Returns the normalized (lowercase, trimmed) domain or an error.
 func validateDomain(raw string) (string, error) {
 	d := strings.TrimSpace(strings.ToLower(raw))
 	d = strings.TrimSuffix(d, ".")
@@ -327,7 +331,6 @@ func validateDomain(raw string) (string, error) {
 	return d, nil
 }
 
-// toSet converts a string slice to a set (map[string]struct{}).
 func toSet(items []string) map[string]struct{} {
 	s := make(map[string]struct{}, len(items))
 	for _, item := range items {
@@ -336,7 +339,6 @@ func toSet(items []string) map[string]struct{} {
 	return s
 }
 
-// removeFromSlice returns a new slice with all occurrences of target removed.
 func removeFromSlice(s []string, target string) []string {
 	result := make([]string, 0, len(s))
 	for _, item := range s {
@@ -347,7 +349,6 @@ func removeFromSlice(s []string, target string) []string {
 	return result
 }
 
-// countActive counts items in a slice that are not in the excluded set.
 func countActive(items []string, excluded map[string]struct{}) int {
 	count := 0
 	for _, item := range items {

@@ -1,3 +1,6 @@
+// Does:  Probes whether a web server answers for a name, over HTTPS first and then HTTP.
+// Holds: Only HEAD requests go out, on the caller's client, and any response, 4xx or 5xx included, counts as live.
+
 package enrichment
 
 import (
@@ -8,20 +11,17 @@ import (
 
 const userAgent = "ctsnare/1.0 (domain-liveness-check)"
 
-// ProbeLiveness HEAD-probes the domain, HTTPS then HTTP. isLive is true for any
-// response (even 4xx/5xx): a server is listening.
-func ProbeLiveness(ctx context.Context, httpClient *http.Client, domainName string) (statusCode int, isLive bool, err error) {
-	code, err := doHEAD(ctx, httpClient, "https://"+domainName+"/")
-	if err == nil {
-		return code, true, nil
-	}
+var probeSchemes = [...]string{"https", "http"}
 
-	code, err = doHEAD(ctx, httpClient, "http://"+domainName+"/")
-	if err == nil {
-		return code, true, nil
+func probeLiveness(ctx context.Context, httpClient *http.Client, domainName string) (rootURL string, statusCode int, isLive bool, err error) {
+	for _, scheme := range probeSchemes {
+		rootURL = scheme + "://" + domainName + "/"
+		statusCode, err = doHEAD(ctx, httpClient, rootURL)
+		if err == nil {
+			return rootURL, statusCode, true, nil
+		}
 	}
-
-	return 0, false, fmt.Errorf("both HTTPS and HTTP probes failed for %s: %w", domainName, err)
+	return "", 0, false, fmt.Errorf("both HTTPS and HTTP probes failed for %s: %w", domainName, err)
 }
 
 func doHEAD(ctx context.Context, client *http.Client, url string) (int, error) {

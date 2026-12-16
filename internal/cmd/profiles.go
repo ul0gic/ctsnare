@@ -1,3 +1,6 @@
+// Does:  Defines the profiles commands that list keyword profiles and show one with its effective skip suffixes.
+// Holds: Custom profiles come from the same config file every other command loads.
+
 package cmd
 
 import (
@@ -46,16 +49,14 @@ func init() {
 	rootCmd.AddCommand(profilesCmd)
 }
 
-// newProfileManager creates a profile.Manager wired with custom profiles from config.
 func newProfileManager() (*profile.Manager, error) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := loadConfig()
 	if err != nil {
 		return nil, fmt.Errorf("loading config: %w", err)
 	}
 	return profile.NewManager(cfg.CustomProfiles), nil
 }
 
-// runProfilesList lists all available profiles with their descriptions.
 func runProfilesList(_ *cobra.Command, _ []string) error {
 	mgr, err := newProfileManager()
 	if err != nil {
@@ -79,10 +80,8 @@ func runProfilesList(_ *cobra.Command, _ []string) error {
 	return nil
 }
 
-// runProfilesShow displays full details for a named profile, including the
-// effective skip suffix list with user overrides applied.
 func runProfilesShow(_ *cobra.Command, args []string) error {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
@@ -99,8 +98,6 @@ func runProfilesShow(_ *cobra.Command, args []string) error {
 	return nil
 }
 
-// PrintProfileDetail prints the full details of a profile to stdout.
-// If overrides has additions or removals, annotates skip suffixes accordingly.
 func PrintProfileDetail(p *domain.Profile, overrides config.SkipOverrides) {
 	fmt.Printf("Profile: %s\n", p.Name)
 	if p.Description != "" {

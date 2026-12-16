@@ -1,4 +1,6 @@
-// Package profile manages keyword profiles for domain scoring.
+// Does:  Keeps the built-in and custom keyword profiles and resolves a custom profile that extends a built-in.
+// Holds: LoadProfile returns a copy, so a caller that reassigns a field never changes the stored profile.
+
 package profile
 
 import (
@@ -8,13 +10,10 @@ import (
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
-// Manager loads and manages keyword profiles, satisfying domain.ProfileLoader.
 type Manager struct {
 	profiles map[string]domain.Profile
 }
 
-// NewManager pre-loads the built-in profiles plus any custom profiles, which may
-// extend a built-in by name (see resolveProfile).
 func NewManager(customProfiles map[string]domain.Profile) *Manager {
 	m := &Manager{
 		profiles: make(map[string]domain.Profile),
@@ -33,7 +32,6 @@ func NewManager(customProfiles map[string]domain.Profile) *Manager {
 	return m
 }
 
-// LoadProfile returns the named profile or an error if it does not exist.
 func (m *Manager) LoadProfile(name string) (*domain.Profile, error) {
 	p, ok := m.profiles[name]
 	if !ok {
@@ -42,7 +40,6 @@ func (m *Manager) LoadProfile(name string) (*domain.Profile, error) {
 	return &p, nil
 }
 
-// ListProfiles returns all available profile names in sorted order.
 func (m *Manager) ListProfiles() []string {
 	names := make([]string, 0, len(m.profiles))
 	for name := range m.profiles {
@@ -52,8 +49,7 @@ func (m *Manager) ListProfiles() []string {
 	return names
 }
 
-// resolveProfile inherits from a built-in when custom.Description is "extends:<base>";
-// the convention lives in Description to avoid adding a field to the frozen domain.Profile.
+// Why: The base name rides in Description as "extends:<base>" so domain.Profile needs no new field.
 func resolveProfile(name string, custom domain.Profile, builtins map[string]domain.Profile) domain.Profile {
 	const prefix = "extends:"
 	if len(custom.Description) > len(prefix) && custom.Description[:len(prefix)] == prefix {

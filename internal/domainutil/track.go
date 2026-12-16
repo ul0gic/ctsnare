@@ -1,13 +1,10 @@
+// Does:  Normalizes track targets and matches a name against them as the apex or any subdomain.
+// Holds: A name matches a target only when equal to it or ending in a dot and the target, so notopenai.com never matches openai.com.
+
 package domainutil
 
 import "strings"
 
-// NormalizeTrackTarget canonicalizes a tracking target for exact,
-// case-insensitive matching; whitespace-only input normalizes to "".
-//
-//	"OpenAI.com"   -> "openai.com"
-//	"*.openai.com" -> "openai.com"
-//	".openai.com"  -> "openai.com"
 func NormalizeTrackTarget(target string) string {
 	t := strings.ToLower(strings.TrimSpace(target))
 	t = strings.TrimPrefix(t, "*.")
@@ -16,8 +13,6 @@ func NormalizeTrackTarget(target string) string {
 	return t
 }
 
-// NormalizeTrackTargets normalizes each target in order, dropping empties; nil
-// or empty input yields nil.
 func NormalizeTrackTargets(targets []string) []string {
 	if len(targets) == 0 {
 		return nil
@@ -34,8 +29,7 @@ func NormalizeTrackTargets(targets []string) []string {
 	return out
 }
 
-// MatchesTrackTarget reports apex-plus-subdomain match (d == target OR subdomain
-// of target). target MUST be pre-normalized; the storage SQL predicate must agree (parity test).
+// Holds: Matches exactly the names storage's domain predicate matches, given a target NormalizeTrackTarget returned.
 func MatchesTrackTarget(d, target string) bool {
 	if target == "" {
 		return false
@@ -47,7 +41,6 @@ func MatchesTrackTarget(d, target string) bool {
 	return strings.HasSuffix(dl, "."+target)
 }
 
-// MatchesAnyTrackTarget reports whether d matches any normalized target.
 func MatchesAnyTrackTarget(d string, targets []string) bool {
 	for _, t := range targets {
 		if MatchesTrackTarget(d, t) {

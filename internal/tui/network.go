@@ -1,3 +1,6 @@
+// Does:  Lists shared-IP clusters of flagged domains and opens the explorer on the cluster under the cursor.
+// Holds: Rows are built for the columns shown, so every row has exactly one cell per column.
+
 package tui
 
 import (
@@ -6,18 +9,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/table"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/table"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
-// networkSampleMinWidth is the width at which the sample-domains column appears;
-// below it the column is dropped so IP, counts, and provider stay readable.
 const networkSampleMinWidth = 100
 
-// NetworkModel lists infrastructure clusters — flagged domains sharing a
-// resolved IP — with Enter drilling into the explorer filtered to that cluster.
 type NetworkModel struct {
 	table    table.Model
 	clusters []domain.NetworkCluster
@@ -26,10 +25,9 @@ type NetworkModel struct {
 	width    int
 	height   int
 	ready    bool
-	showSamp bool // include the sample-domains column (set by width on resize)
+	showSamp bool
 }
 
-// NewNetworkModel creates a new network-clusters view.
 func NewNetworkModel(store domain.Store) NetworkModel {
 	t := table.New(
 		table.WithColumns(networkTableColumns(false)),
@@ -70,7 +68,7 @@ func (m NetworkModel) Update(msg tea.Msg) (NetworkModel, tea.Cmd) {
 	case ClustersLoadedMsg:
 		return m.handleClustersLoaded(msg), nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
 
@@ -78,12 +76,10 @@ func (m NetworkModel) Update(msg tea.Msg) (NetworkModel, tea.Cmd) {
 	return m, cmd
 }
 
-// resize recomputes the table dimensions for a new terminal size and toggles the
-// sample-domains column when the width crosses the disclosure threshold.
 func (m NetworkModel) resize(msg tea.WindowSizeMsg) NetworkModel {
 	m.width = msg.Width
 	m.height = msg.Height
-	// Layout matches the explorer: tabBar(3) + panel borders(2) + header(2) + helpBar(1) = 8 lines chrome.
+	// Why: Tab bar (3), panel borders (2), table header (2) and help bar (1) take 8 rows.
 	tableHeight := m.height - 8
 	if tableHeight < 3 {
 		tableHeight = 3
@@ -102,7 +98,6 @@ func (m NetworkModel) resize(msg tea.WindowSizeMsg) NetworkModel {
 	return m
 }
 
-// handleClustersLoaded applies a freshly loaded cluster set.
 func (m NetworkModel) handleClustersLoaded(msg ClustersLoadedMsg) NetworkModel {
 	m.clusters = msg.Clusters
 	m.loading = false
@@ -110,8 +105,7 @@ func (m NetworkModel) handleClustersLoaded(msg ClustersLoadedMsg) NetworkModel {
 	return m
 }
 
-// handleKey routes a key press to the matching network action.
-func (m NetworkModel) handleKey(msg tea.KeyMsg) (NetworkModel, tea.Cmd) {
+func (m NetworkModel) handleKey(msg tea.KeyPressMsg) (NetworkModel, tea.Cmd) {
 	switch msg.String() {
 	case "enter":
 		return m.drillIntoCluster()
@@ -125,8 +119,6 @@ func (m NetworkModel) handleKey(msg tea.KeyMsg) (NetworkModel, tea.Cmd) {
 	return m, cmd
 }
 
-// drillIntoCluster emits a ShowClusterMsg for the cluster under the cursor, so
-// the app can switch to the explorer filtered to that IP's member domains.
 func (m NetworkModel) drillIntoCluster() (NetworkModel, tea.Cmd) {
 	row := m.table.Cursor()
 	if row < 0 || row >= len(m.clusters) {
@@ -136,8 +128,6 @@ func (m NetworkModel) drillIntoCluster() (NetworkModel, tea.Cmd) {
 	return m, func() tea.Msg { return ShowClusterMsg{IP: ip} }
 }
 
-// reload re-reads clusters from the store. Exposed for the app to call when the
-// network view is (re)entered.
 func (m NetworkModel) reload() (NetworkModel, tea.Cmd) {
 	m.loading = true
 	return m, m.loadClustersCmd()
@@ -167,7 +157,6 @@ func (m NetworkModel) View() string {
 	)
 }
 
-// buildPanelTitle constructs the title string for the network panel border.
 func (m NetworkModel) buildPanelTitle() string {
 	status := "shared-IP clusters (≥2 domains, CDN edges excluded)"
 	if m.loading {
@@ -176,7 +165,6 @@ func (m NetworkModel) buildPanelTitle() string {
 	return fmt.Sprintf("Infrastructure ── %s ── %d clusters", status, len(m.clusters))
 }
 
-// renderEmptyState returns a centered hint shown when there are no clusters.
 func (m NetworkModel) renderEmptyState() string {
 	msg := "No infrastructure clusters yet. Clusters appear once enrichment resolves" +
 		" two or more flagged domains to the same dedicated IP."
@@ -202,8 +190,7 @@ func (m NetworkModel) renderHelpBar() string {
 	return " " + help
 }
 
-// networkTableColumns returns the cluster column set; column order must match
-// the cell order in clusterToRow.
+// Holds: Columns are in clusterToRow's cell order.
 func networkTableColumns(showSamp bool) []table.Column {
 	cols := []table.Column{
 		{Title: "IP", Width: 17},
@@ -226,7 +213,6 @@ func (m NetworkModel) clustersToRows() []table.Row {
 	return rows
 }
 
-// clusterToRow formats a single cluster into a table row.
 func (m NetworkModel) clusterToRow(c domain.NetworkCluster) table.Row {
 	provider := c.HostingProvider
 	if provider == "" {

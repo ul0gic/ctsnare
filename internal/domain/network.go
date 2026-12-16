@@ -1,9 +1,10 @@
+// Does:  Defines the cluster of flagged names that resolve to one shared IP, as the network view lists it.
+// Holds: A cluster is never a CDN edge IP, so a HostingProvider in it names a host the names share by choice.
+
 package domain
 
 import "time"
 
-// NetworkCluster aggregates every flagged domain resolving to one shared IP,
-// surfacing an operator's whole campaign; CDN-edge IPs are excluded upstream.
 type NetworkCluster struct {
 	IP string
 
@@ -11,7 +12,6 @@ type NetworkCluster struct {
 
 	LiveCount int
 
-	// CDN-edge providers are excluded upstream, so a value here is a dedicated host.
 	HostingProvider string
 
 	MaxScore int
@@ -20,6 +20,6 @@ type NetworkCluster struct {
 
 	LastSeen time.Time
 
-	// Bounded preview (highest score first) for display without loading full membership.
+	// Does:  Holds a bounded preview of the names, highest score first, never the whole membership.
 	SampleDomains []string
 }

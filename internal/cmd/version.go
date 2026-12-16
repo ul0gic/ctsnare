@@ -1,12 +1,13 @@
+// Does:  Resolves the version string that --version prints.
+// Holds: A release build prints its linker-set version; any other build prints its module version, else "dev".
+
 package cmd
 
 import "runtime/debug"
 
-// version is injected by GoReleaser via ldflags; it stays "dev" for plain
-// builds, where resolveVersion falls back to module build info.
+// Why: GoReleaser sets this with the linker's -X flag, so it must stay a variable, not a constant.
 var version = "dev"
 
-// resolveVersion returns the effective version string for --version output.
 func resolveVersion() string {
 	if version != "dev" {
 		return version

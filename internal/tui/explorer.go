@@ -1,3 +1,6 @@
+// Does:  Lists stored hits in a sortable, filterable table with selection, bookmarks and confirmed deletes.
+// Holds: A delete reaches the store only after its confirmation prompt is answered y.
+
 package tui
 
 import (
@@ -6,35 +9,30 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/bubbles/table"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/table"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
-// ipColumnMinWidth is the width at which the IP column appears; below it the IP
-// is dropped so domain/keywords/issuer stay readable.
 const ipColumnMinWidth = 110
 
 var explorerColumns = []string{
 	"Severity", "Score", "Domain", "Keywords", "IP", "Issuer", "Session", "Timestamp",
 }
 
-// sortColumns maps a sort-cycle index to a DB sort field; IP sorts on the
-// resolved_ips JSON text, clustering shared addresses though it isn't numeric.
+// Why: resolved_ips sorts as JSON text, which clusters shared addresses but not in numeric order.
 var sortColumns = []string{
 	"severity", "score", "domain", "keywords", "resolved_ips", "issuer", "session", "created_at",
 }
 
-// deleteStatusMsg provides feedback after a delete operation.
 type deleteStatusMsg struct {
 	Success bool
 	Count   int
 	Err     error
 }
 
-// ExplorerModel displays a filterable, sortable table of stored hits.
 type ExplorerModel struct {
 	table         table.Model
 	hits          []domain.Hit
@@ -48,17 +46,16 @@ type ExplorerModel struct {
 	height        int
 	ready         bool
 	selected      map[int]bool
-	keepSelection bool   // preserve selection across the next reload (e.g. sort)
-	confirmAction string // empty, "delete-single", "delete-batch", "clear-all"
-	confirmDomain string // domain for single delete confirmation
-	// Suppresses deleted domains until the next reload so an in-flight poller
-	// re-insert can't resurrect a just-deleted row; every reload clears it.
+	keepSelection bool
+	confirmAction string
+	confirmDomain string
+	// Why: A poller re-insert in flight could bring back a just-deleted row before the next reload.
 	deletedSet map[string]bool
-	statusText string // brief status message shown in filter bar
-	showIP     bool   // include the resolved-IP column (set by width on resize)
+	statusText string
+	showIP     bool
+	more       bool
 }
 
-// NewExplorerModel creates a new DB explorer view. A nil store renders empty.
 func NewExplorerModel(store domain.Store) ExplorerModel {
 	t := table.New(
 		table.WithColumns(explorerTableColumns(false)),
@@ -120,7 +117,7 @@ func (m ExplorerModel) Update(msg tea.Msg) (ExplorerModel, tea.Cmd) {
 	case BookmarkToggleMsg:
 		return m.applyBookmarkToggle(msg), nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
 
@@ -131,29 +128,26 @@ func (m ExplorerModel) Update(msg tea.Msg) (ExplorerModel, tea.Cmd) {
 func (m ExplorerModel) resize(msg tea.WindowSizeMsg) ExplorerModel {
 	m.width = msg.Width
 	m.height = msg.Height
-	// Layout: tabBar(3) + panel top border(1) + table header+border(2) + panel bottom border(1) + helpBar(1) = 8 lines chrome
+	// Why: Tab bar (3), panel borders (2), table header (2) and help bar (1) take 8 rows.
 	tableHeight := m.height - 8
 	if tableHeight < 3 {
 		tableHeight = 3
 	}
 
-	// Reveal the IP column only at wider widths; rebuild columns and rows when
-	// the visibility flips so the header and every row carry the same cell count.
 	showIP := m.width >= ipColumnMinWidth
 	if showIP != m.showIP {
 		m.showIP = showIP
 		m.table.SetColumns(explorerTableColumns(showIP))
-		m.table.SetRows(m.hitsToRows())
 	}
+	// Why: Rows carry palette colours, and a palette change reaches every view as a resize.
+	m.table.SetRows(m.hitsToRows())
 
-	// Table width fits inside the panel borders (2 chars for left+right).
 	m.table.SetWidth(m.width - 2)
 	m.table.SetHeight(tableHeight)
 	m.ready = true
 	return m
 }
 
-// applyDeleteStatus records the outcome of a delete operation in the status bar.
 func (m ExplorerModel) applyDeleteStatus(msg deleteStatusMsg) ExplorerModel {
 	if msg.Success {
 		m.statusText = fmt.Sprintf("Deleted %d hit(s)", msg.Count)
@@ -163,8 +157,6 @@ func (m ExplorerModel) applyDeleteStatus(msg deleteStatusMsg) ExplorerModel {
 	return m
 }
 
-// applyBookmarkToggle updates the local bookmark state for a domain and
-// refreshes the affected row.
 func (m ExplorerModel) applyBookmarkToggle(msg BookmarkToggleMsg) ExplorerModel {
 	for i := range m.hits {
 		if m.hits[i].Domain == msg.Domain {
@@ -176,8 +168,6 @@ func (m ExplorerModel) applyBookmarkToggle(msg BookmarkToggleMsg) ExplorerModel 
 	return m
 }
 
-// handleHitsLoaded applies a loaded hit set, dropping recently deleted domains
-// and remapping selection by domain identity when keepSelection is set.
 func (m ExplorerModel) handleHitsLoaded(msg HitsLoadedMsg) ExplorerModel {
 	filtered := make([]domain.Hit, 0, len(msg.Hits))
 	for _, h := range msg.Hits {
@@ -205,22 +195,20 @@ func (m ExplorerModel) handleHitsLoaded(msg HitsLoadedMsg) ExplorerModel {
 		m.hits = filtered
 		m.selected = make(map[int]bool)
 	}
+	m.more = msg.More
 	m.loading = false
 	m.table.SetRows(m.hitsToRows())
 	return m
 }
 
-// handleKey routes a key press to the matching explorer action. The
-// confirmation overlay takes precedence over all other bindings.
-func (m ExplorerModel) handleKey(msg tea.KeyMsg) (ExplorerModel, tea.Cmd) {
+func (m ExplorerModel) handleKey(msg tea.KeyPressMsg) (ExplorerModel, tea.Cmd) {
 	if m.confirmAction != "" {
 		return m.handleConfirm(msg)
 	}
 
 	m.statusText = ""
 
-	// Route C through the keymap binding so the help overlay and handler share
-	// one source of truth for the most destructive action.
+	// Why: C goes through the keymap so the help overlay and this handler share its binding.
 	if key.Matches(msg, m.keys.Clear) {
 		return m.handleDeleteKey("C"), nil
 	}
@@ -234,12 +222,12 @@ func (m ExplorerModel) handleKey(msg tea.KeyMsg) (ExplorerModel, tea.Cmd) {
 	return m, cmd
 }
 
-// handleActionKey dispatches the explorer's non-confirmation action keys. It
-// returns handled=false when the key should fall through to the table.
 func (m ExplorerModel) handleActionKey(key string) (handled bool, model ExplorerModel, cmd tea.Cmd) {
 	switch key {
 	case "s":
-		return true, m.cycleSort(), m.loadHitsCmd()
+		// Why: m still holds the previous sort, so the reload must come from the cycled model.
+		model = m.cycleSort()
+		return true, model, model.loadHitsCmd()
 
 	case "enter":
 		model, cmd = m.showDetailCmd()
@@ -249,21 +237,20 @@ func (m ExplorerModel) handleActionKey(key string) (handled bool, model Explorer
 		model, cmd = m.reload()
 		return true, model, cmd
 
-	case " ", "a", "A": // selection keys
+	case "space", "a", "A":
 		model, cmd = m.handleSelectionKey(key)
 		return true, model, cmd
 
-	case "d", "D": // destructive keys (open a confirmation)
+	case "d", "D":
 		return true, m.handleDeleteKey(key), nil
 
-	case "b": // bookmark toggle
+	case "b":
 		model, cmd = m.bookmarkCurrent()
 		return true, model, cmd
 	}
 	return false, m, nil
 }
 
-// showDetailCmd emits a ShowDetailMsg for the row under the cursor, if any.
 func (m ExplorerModel) showDetailCmd() (ExplorerModel, tea.Cmd) {
 	if row, ok := m.currentRow(); ok {
 		hit := m.hits[row]
@@ -272,8 +259,6 @@ func (m ExplorerModel) showDetailCmd() (ExplorerModel, tea.Cmd) {
 	return m, nil
 }
 
-// reload triggers an explicit reload, clearing the per-cycle deleted-domain
-// guard and any transient status text.
 func (m ExplorerModel) reload() (ExplorerModel, tea.Cmd) {
 	m.deletedSet = make(map[string]bool)
 	m.statusText = ""
@@ -281,7 +266,6 @@ func (m ExplorerModel) reload() (ExplorerModel, tea.Cmd) {
 	return m, m.loadHitsCmd()
 }
 
-// bookmarkCurrent toggles the bookmark on the row under the cursor, if any.
 func (m ExplorerModel) bookmarkCurrent() (ExplorerModel, tea.Cmd) {
 	if row, ok := m.currentRow(); ok {
 		return m, m.bookmarkToggleCmd(row)
@@ -289,11 +273,9 @@ func (m ExplorerModel) bookmarkCurrent() (ExplorerModel, tea.Cmd) {
 	return m, nil
 }
 
-// handleSelectionKey handles the row-selection bindings: toggle (space),
-// select-all (a), and deselect-all (A).
 func (m ExplorerModel) handleSelectionKey(key string) (ExplorerModel, tea.Cmd) {
 	switch key {
-	case " ":
+	case "space":
 		return m.toggleSelect()
 	case "a":
 		for i := range m.hits {
@@ -306,8 +288,6 @@ func (m ExplorerModel) handleSelectionKey(key string) (ExplorerModel, tea.Cmd) {
 	return m, nil
 }
 
-// handleDeleteKey arms a confirmation overlay for the destructive bindings:
-// delete-single (d), delete-batch (D), and clear-all (C).
 func (m ExplorerModel) handleDeleteKey(key string) ExplorerModel {
 	switch key {
 	case "d":
@@ -325,15 +305,11 @@ func (m ExplorerModel) handleDeleteKey(key string) ExplorerModel {
 	return m
 }
 
-// currentRow returns the index of the row under the cursor and whether it is
-// within bounds of the current hit set.
 func (m ExplorerModel) currentRow() (int, bool) {
 	row := m.table.Cursor()
 	return row, row >= 0 && row < len(m.hits)
 }
 
-// cycleSort advances to the next sort column, flips the sort direction, and
-// marks the model for a selection-preserving reload.
 func (m ExplorerModel) cycleSort() ExplorerModel {
 	m.sortCol = (m.sortCol + 1) % len(sortColumns)
 	m.filter.SortBy = sortColumns[m.sortCol]
@@ -349,8 +325,6 @@ func (m ExplorerModel) cycleSort() ExplorerModel {
 	return m
 }
 
-// toggleSelect flips the selection state of the row under the cursor and
-// advances the cursor down one row.
 func (m ExplorerModel) toggleSelect() (ExplorerModel, tea.Cmd) {
 	row, ok := m.currentRow()
 	if !ok {
@@ -363,12 +337,11 @@ func (m ExplorerModel) toggleSelect() (ExplorerModel, tea.Cmd) {
 	}
 	m.table.SetRows(m.hitsToRows())
 	var cmd tea.Cmd
-	m.table, cmd = m.table.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.table, cmd = m.table.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	return m, cmd
 }
 
-// handleConfirm processes key input during the confirmation overlay.
-func (m ExplorerModel) handleConfirm(msg tea.KeyMsg) (ExplorerModel, tea.Cmd) {
+func (m ExplorerModel) handleConfirm(msg tea.KeyPressMsg) (ExplorerModel, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y":
 		action := m.confirmAction
@@ -405,7 +378,11 @@ func (m ExplorerModel) View() string {
 		return "Initializing explorer..."
 	}
 
-	tabExtra := StyleHelpDesc.Render(fmt.Sprintf("%d hits", len(m.hits))) + " " + StyleHelpDesc.Render(formatClock())
+	tabCount := fmt.Sprintf("%d hits", len(m.hits))
+	if m.more {
+		tabCount = fmt.Sprintf("%d+ hits", len(m.hits))
+	}
+	tabExtra := StyleHelpDesc.Render(tabCount) + " " + StyleHelpDesc.Render(formatClock())
 	tabBar := renderTabBar(viewExplorer, m.width, tabExtra)
 
 	panelTitle := m.buildPanelTitle()
@@ -432,7 +409,6 @@ func (m ExplorerModel) View() string {
 	)
 }
 
-// buildPanelTitle constructs the title string for the explorer panel border.
 func (m ExplorerModel) buildPanelTitle() string {
 	parts := m.filterParts()
 
@@ -448,6 +424,9 @@ func (m ExplorerModel) buildPanelTitle() string {
 
 	sortLabel := fmt.Sprintf("sort:%s %s", explorerColumns[m.sortCol], m.sortDir)
 	hitCount := fmt.Sprintf("%d hits", len(m.hits))
+	if m.more {
+		hitCount = fmt.Sprintf("first %d hits, more not shown", len(m.hits))
+	}
 
 	title := fmt.Sprintf("Filters: %s ── %s ── %s", filterStr, sortLabel, hitCount)
 
@@ -462,7 +441,6 @@ func (m ExplorerModel) buildPanelTitle() string {
 	return title
 }
 
-// filterParts renders the active filter fields as human-readable label segments.
 func (m ExplorerModel) filterParts() []string {
 	var parts []string
 	if m.filter.Keyword != "" {
@@ -483,20 +461,38 @@ func (m ExplorerModel) filterParts() []string {
 	if m.filter.LiveOnly {
 		parts = append(parts, "live:yes")
 	}
-	if m.filter.Bookmarked != nil {
-		if *m.filter.Bookmarked {
-			parts = append(parts, "bookmarked:yes")
-		} else {
-			parts = append(parts, "bookmarked:no")
-		}
+	if part := bookmarkedPart(m.filter.Bookmarked); part != "" {
+		parts = append(parts, part)
 	}
+	return append(parts, m.drillParts()...)
+}
+
+// Does:  Names the filters a drill-down from another view sets.
+func (m ExplorerModel) drillParts() []string {
+	var parts []string
 	if m.filter.BaseDomain != "" {
 		parts = append(parts, "base:"+m.filter.BaseDomain)
+	}
+	if m.filter.CampaignID != 0 {
+		parts = append(parts, fmt.Sprintf("campaign:%d", m.filter.CampaignID))
+	}
+	if m.filter.FactKind != "" {
+		parts = append(parts, "fact:"+m.filter.FactKind+":"+truncate(m.filter.FactValue, 19))
 	}
 	return parts
 }
 
-// SetFilter updates the active query filter and triggers a reload.
+func bookmarkedPart(bookmarked *bool) string {
+	switch {
+	case bookmarked == nil:
+		return ""
+	case *bookmarked:
+		return "bookmarked:yes"
+	default:
+		return "bookmarked:no"
+	}
+}
+
 func (m *ExplorerModel) SetFilter(f domain.QueryFilter) tea.Cmd {
 	f.SortBy = m.filter.SortBy
 	f.SortDir = m.filter.SortDir
@@ -522,8 +518,6 @@ func (m ExplorerModel) renderConfirmPrompt() string {
 	return StyleConfirmOverlay.Width(m.width - 2).Render(" " + prompt)
 }
 
-// renderEmptyState shows a centered hint that distinguishes "no data yet" from
-// "no matches for the active filter", padded to the table height.
 func (m ExplorerModel) renderEmptyState() string {
 	var msg string
 	if len(m.filterParts()) > 0 {
@@ -546,8 +540,6 @@ func (m ExplorerModel) renderHelpBar() string {
 	kv := func(k, v string) string {
 		return StyleHelpKey.Render(k) + StyleHelpDesc.Render(v)
 	}
-	// Lead with the everyday keys, then the destructive batch keys (notably C,
-	// which wipes the whole DB), then ? for the full key list.
 	help := kv("Tab", "=views") + sep +
 		kv("s", "=sort") + sep +
 		kv("f", "=filter") + sep +
@@ -563,8 +555,7 @@ func (m ExplorerModel) renderHelpBar() string {
 	return " " + help
 }
 
-// explorerTableColumns returns the column set; the optional IP column slots
-// between Keywords and Issuer to match explorerColumns and hitToRow.
+// Holds: Columns are in hitToRow's cell order, with IP between Keywords and Issuer.
 func explorerTableColumns(showIP bool) []table.Column {
 	cols := []table.Column{
 		{Title: " ", Width: 4},
@@ -584,7 +575,6 @@ func explorerTableColumns(showIP bool) []table.Column {
 	return cols
 }
 
-// primaryIP returns the first resolved IP for a hit, or "—" when none is known.
 func primaryIP(hit domain.Hit) string {
 	if len(hit.ResolvedIPs) == 0 {
 		return "—"
@@ -600,8 +590,6 @@ func (m ExplorerModel) hitsToRows() []table.Row {
 	return rows
 }
 
-// hitToRow formats a single hit into a styled table row. Index i is used to
-// reflect the row's selection state in the checkbox column.
 func (m ExplorerModel) hitToRow(i int, hit domain.Hit) table.Row {
 	checkbox := "[ ]"
 	if m.selected[i] {
@@ -629,8 +617,6 @@ func (m ExplorerModel) hitToRow(i int, hit domain.Hit) table.Row {
 	return append(row, issuer, hit.Session, ts)
 }
 
-// truncate shortens s to maxLen runes (ellipsis when cut), operating on runes
-// not bytes so multibyte IDN/homograph domains never split into invalid UTF-8.
 func truncate(s string, maxLen int) string {
 	if maxLen <= 0 {
 		return ""
@@ -645,16 +631,14 @@ func truncate(s string, maxLen int) string {
 	return string(r[:maxLen-3]) + "..."
 }
 
-// formatDomainCell renders a domain with bookmark/live indicators, truncating
-// the domain so the decorated string fits the column width.
 func formatDomainCell(hit domain.Hit) string {
 	dom := hit.Domain
 	maxDom := 34
 	if hit.Bookmarked {
-		maxDom -= 2 // room for "* " prefix
+		maxDom -= 2
 	}
 	if hit.IsLive {
-		maxDom -= 4 // room for " [L]" suffix
+		maxDom -= 4
 	}
 	dom = truncate(dom, maxDom)
 	if hit.Bookmarked {
@@ -673,11 +657,19 @@ func (m ExplorerModel) loadHitsCmd() tea.Cmd {
 		}
 	}
 	filter := m.filter
+	limit := filter.Limit
+	// Why: One row past the limit tells a cut list from one that holds exactly the limit.
+	if limit > 0 {
+		filter.Limit = limit + 1
+	}
 	store := m.store
 	return func() tea.Msg {
 		hits, err := store.QueryHits(context.Background(), filter)
 		if err != nil {
 			return HitsLoadedMsg{Hits: nil}
+		}
+		if limit > 0 && len(hits) > limit {
+			return HitsLoadedMsg{Hits: hits[:limit], More: true}
 		}
 		return HitsLoadedMsg{Hits: hits}
 	}
