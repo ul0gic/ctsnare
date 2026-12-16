@@ -48,7 +48,7 @@ var queryCmd = &cobra.Command{
 	Short: "Search and filter stored hits",
 	Long: `Search the local database for stored hits matching the given filters.
 
-All flags are optional and composable — unset flags match everything.
+All flags are optional and combine; an unset flag matches everything.
 Results are sorted by score descending by default.
 
 Examples:

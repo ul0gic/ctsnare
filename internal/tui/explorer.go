@@ -54,6 +54,12 @@ type ExplorerModel struct {
 	statusText string
 	showIP     bool
 	more       bool
+	// Does:  Names what a drill-down listed here, such as one campaign; empty when the list is the user's own filter.
+	place string
+	// Does:  Names the places behind this list, oldest first.
+	trail []string
+	// Does:  Holds the row to put the cursor on when the next load arrives; -1 when none is waiting.
+	restoreCursor int
 }
 
 func NewExplorerModel(store domain.Store) ExplorerModel {
@@ -76,14 +82,15 @@ func NewExplorerModel(store domain.Store) ExplorerModel {
 	t.SetStyles(s)
 
 	return ExplorerModel{
-		table:      t,
-		hits:       make([]domain.Hit, 0),
-		selected:   make(map[int]bool),
-		deletedSet: make(map[string]bool),
-		sortCol:    1,
-		sortDir:    "DESC",
-		store:      store,
-		keys:       DefaultKeyMap(),
+		table:         t,
+		hits:          make([]domain.Hit, 0),
+		selected:      make(map[int]bool),
+		deletedSet:    make(map[string]bool),
+		sortCol:       1,
+		sortDir:       "DESC",
+		store:         store,
+		restoreCursor: -1,
+		keys:          DefaultKeyMap(),
 		filter: domain.QueryFilter{
 			Limit:   50,
 			SortBy:  "score",
@@ -128,8 +135,8 @@ func (m ExplorerModel) Update(msg tea.Msg) (ExplorerModel, tea.Cmd) {
 func (m ExplorerModel) resize(msg tea.WindowSizeMsg) ExplorerModel {
 	m.width = msg.Width
 	m.height = msg.Height
-	// Why: Tab bar (3), panel borders (2), table header (2) and help bar (1) take 8 rows.
-	tableHeight := m.height - 8
+	// Why: Tab bar (3), panel borders (2), the explaining line (1), table header (2) and help bar (1) take 9 rows.
+	tableHeight := m.height - 9
 	if tableHeight < 3 {
 		tableHeight = 3
 	}
@@ -198,6 +205,14 @@ func (m ExplorerModel) handleHitsLoaded(msg HitsLoadedMsg) ExplorerModel {
 	m.more = msg.More
 	m.loading = false
 	m.table.SetRows(m.hitsToRows())
+	return m.placeCursor()
+}
+
+func (m ExplorerModel) placeCursor() ExplorerModel {
+	if m.restoreCursor >= 0 {
+		m.table.SetCursor(max(0, min(m.restoreCursor, len(m.hits)-1)))
+		m.restoreCursor = -1
+	}
 	return m
 }
 
@@ -392,7 +407,8 @@ func (m ExplorerModel) View() string {
 		tableView = m.renderEmptyState()
 	}
 
-	contentPanel := renderTitledPanel(panelTitle, tableView, m.width)
+	explain := renderExplain("Stored hits. [L] = the site answered a probe. ~word = looks like the word. Enter opens a hit.", m.width)
+	contentPanel := renderTitledPanel(panelTitle, lipgloss.JoinVertical(lipgloss.Left, explain, tableView), m.width)
 
 	var bottomBar string
 	if m.confirmAction != "" {
@@ -410,25 +426,17 @@ func (m ExplorerModel) View() string {
 }
 
 func (m ExplorerModel) buildPanelTitle() string {
-	parts := m.filterParts()
-
-	var filterStr string
-	if len(parts) > 0 {
-		filterStr = strings.Join(parts, " | ")
-	} else {
-		filterStr = "no filters"
-	}
-	if m.loading {
-		filterStr = "loading..."
-	}
-
 	sortLabel := fmt.Sprintf("sort:%s %s", explorerColumns[m.sortCol], m.sortDir)
 	hitCount := fmt.Sprintf("%d hits", len(m.hits))
 	if m.more {
 		hitCount = fmt.Sprintf("first %d hits, more not shown", len(m.hits))
 	}
+	if m.loading {
+		hitCount = "loading..."
+	}
 
-	title := fmt.Sprintf("Filters: %s ── %s ── %s", filterStr, sortLabel, hitCount)
+	where := renderTrail(m.trail, m.placeLabel(), max(20, m.width-50))
+	title := fmt.Sprintf("%s ── %s ── %s", where, sortLabel, hitCount)
 
 	if len(m.selected) > 0 {
 		title += fmt.Sprintf(" ── %d selected", len(m.selected))
@@ -467,9 +475,32 @@ func (m ExplorerModel) filterParts() []string {
 	return append(parts, m.drillParts()...)
 }
 
+// Does:  Names what the list holds: the drill-down's own name, the user's filters, or all hits.
+func (m ExplorerModel) placeLabel() string {
+	if m.place != "" {
+		return m.place
+	}
+	if parts := m.filterParts(); len(parts) > 0 {
+		return "Hits where " + strings.Join(parts, " | ")
+	}
+	return "All hits"
+}
+
+func (m ExplorerModel) hasFilter() bool {
+	return len(m.filterParts()) > 0
+}
+
+// Does:  Drops every filter but the sort without loading, for a view that is about to be left.
+func (m *ExplorerModel) clearFilter() {
+	m.filter = domain.QueryFilter{Limit: 50, SortBy: m.filter.SortBy, SortDir: m.filter.SortDir}
+}
+
 // Does:  Names the filters a drill-down from another view sets.
 func (m ExplorerModel) drillParts() []string {
 	var parts []string
+	if m.filter.SharedIP != "" {
+		parts = append(parts, "ip:"+m.filter.SharedIP)
+	}
 	if m.filter.BaseDomain != "" {
 		parts = append(parts, "base:"+m.filter.BaseDomain)
 	}
@@ -502,6 +533,10 @@ func (m *ExplorerModel) SetFilter(f domain.QueryFilter) tea.Cmd {
 	m.filter = f
 	m.loading = true
 	m.deletedSet = make(map[string]bool)
+	// Why: A new list starts at its first row unless a return already named the row to restore.
+	if m.restoreCursor < 0 {
+		m.restoreCursor = 0
+	}
 	return m.loadHitsCmd()
 }
 
@@ -521,7 +556,7 @@ func (m ExplorerModel) renderConfirmPrompt() string {
 func (m ExplorerModel) renderEmptyState() string {
 	var msg string
 	if len(m.filterParts()) > 0 {
-		msg = "No hits match the current filter. Press f to adjust, or ctrl+l in the filter to clear it."
+		msg = "Nothing here. Press Esc to go back or clear the filter, or f to change it."
 	} else {
 		msg = "No hits found. Start watching to populate (ctsnare watch)."
 	}
@@ -540,7 +575,16 @@ func (m ExplorerModel) renderHelpBar() string {
 	kv := func(k, v string) string {
 		return StyleHelpKey.Render(k) + StyleHelpDesc.Render(v)
 	}
-	help := kv("Tab", "=views") + sep +
+	esc := ""
+	switch {
+	case len(m.trail) > 0:
+		esc = kv("Esc", backHint(m.trail)) + sep
+	case m.hasFilter():
+		esc = kv("Esc", "=clear filter") + sep
+	}
+	help := esc + kv("Enter", "=open") + sep +
+		kv("↑/↓", "=move") + sep +
+		kv("Tab", "=views") + sep +
 		kv("s", "=sort") + sep +
 		kv("f", "=filter") + sep +
 		kv("/", "=search") + sep +
@@ -577,7 +621,7 @@ func explorerTableColumns(showIP bool) []table.Column {
 
 func primaryIP(hit domain.Hit) string {
 	if len(hit.ResolvedIPs) == 0 {
-		return "—"
+		return "-"
 	}
 	return hit.ResolvedIPs[0]
 }

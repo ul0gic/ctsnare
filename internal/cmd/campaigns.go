@@ -227,7 +227,8 @@ func timelineLine(c domain.Campaign) string {
 	case !c.LiveSince.IsZero():
 		parts = append(parts, "first seen live "+tableTime(c.LiveSince))
 	}
-	if !c.LastLive.IsZero() {
+	// Why: The live mark is written just after the probe that earned it, so an earlier last-live time is that same probe.
+	if c.LastLive.After(c.LiveSince) {
 		parts = append(parts, "last seen live "+tableTime(c.LastLive))
 	}
 	state := "state " + c.State()

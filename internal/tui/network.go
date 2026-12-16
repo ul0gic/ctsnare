@@ -79,8 +79,8 @@ func (m NetworkModel) Update(msg tea.Msg) (NetworkModel, tea.Cmd) {
 func (m NetworkModel) resize(msg tea.WindowSizeMsg) NetworkModel {
 	m.width = msg.Width
 	m.height = msg.Height
-	// Why: Tab bar (3), panel borders (2), table header (2) and help bar (1) take 8 rows.
-	tableHeight := m.height - 8
+	// Why: Tab bar (3), panel borders (2), the explaining line (1), table header (2) and help bar (1) take 9 rows.
+	tableHeight := m.height - 9
 	if tableHeight < 3 {
 		tableHeight = 3
 	}
@@ -125,7 +125,7 @@ func (m NetworkModel) drillIntoCluster() (NetworkModel, tea.Cmd) {
 		return m, nil
 	}
 	ip := m.clusters[row].IP
-	return m, func() tea.Msg { return ShowClusterMsg{IP: ip} }
+	return m, func() tea.Msg { return ShowClusterMsg{IP: ip, Label: "sites on " + ip} }
 }
 
 func (m NetworkModel) reload() (NetworkModel, tea.Cmd) {
@@ -147,7 +147,8 @@ func (m NetworkModel) View() string {
 	if !m.loading && len(m.clusters) == 0 {
 		tableView = m.renderEmptyState()
 	}
-	contentPanel := renderTitledPanel(title, tableView, m.width)
+	explain := renderExplain("IP addresses that two or more stored sites resolve to. Live = how many answered a probe. Enter lists the sites on an address.", m.width)
+	contentPanel := renderTitledPanel(title, lipgloss.JoinVertical(lipgloss.Left, explain, tableView), m.width)
 
 	return lipgloss.JoinVertical(
 		lipgloss.Left,
@@ -181,9 +182,9 @@ func (m NetworkModel) renderHelpBar() string {
 	kv := func(k, v string) string {
 		return StyleHelpKey.Render(k) + StyleHelpDesc.Render(v)
 	}
-	help := kv("Tab", "=views") + sep +
-		kv("Enter", "=domains") + sep +
-		kv("j/k", "=move") + sep +
+	help := kv("Enter", "=list the sites on this address") + sep +
+		kv("↑/↓", "=move") + sep +
+		kv("Tab", "=views") + sep +
 		kv("r", "=reload") + sep +
 		kv("?", "=help") + sep +
 		kv("q", "=quit")
@@ -216,7 +217,7 @@ func (m NetworkModel) clustersToRows() []table.Row {
 func (m NetworkModel) clusterToRow(c domain.NetworkCluster) table.Row {
 	provider := c.HostingProvider
 	if provider == "" {
-		provider = "—"
+		provider = "-"
 	}
 	row := table.Row{
 		c.IP,

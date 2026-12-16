@@ -167,7 +167,7 @@ func buildAllProfile() domain.Profile {
 		Keywords:       keywords,
 		SuspiciousTLDs: tlds,
 		SkipSuffixes:   GlobalSkipSuffixes,
-		Description:    "Combined profile — all keywords and TLDs from crypto + phishing + ai",
+		Description:    "Every keyword and TLD from crypto, phishing and ai combined",
 	}
 }
 

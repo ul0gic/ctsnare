@@ -4,21 +4,40 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/ul0gic/ctsnare)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/ul0gic/ctsnare?include_prereleases)](https://github.com/ul0gic/ctsnare/releases)
-[![Go Report Card](https://goreportcard.com/badge/github.com/ul0gic/ctsnare)](https://goreportcard.com/report/github.com/ul0gic/ctsnare)
 
-ctsnare reads Certificate Transparency logs, scores every name in each newly logged certificate for phishing, typosquatting and brand impersonation signals, and stores the names that score in a local SQLite database. It can probe stored names for DNS and HTTP liveness, group names issued together into campaigns, send alerts to webhooks or local programs, and show all of it in a terminal UI. It is one binary that talks to the logs directly: no relay, no account, no API key.
+ctsnare watches Certificate Transparency logs for phishing and scam sites while they are being set up. It reads each newly logged certificate, scores every name on it, and stores the names that look like brand impersonation, typosquats or throwaway scam domains in a local SQLite database. It then groups names issued together into campaigns, links sites that share a key, a page or a host, checks which ones answer, and shows all of it in a terminal UI.
 
-A hit is a lead for a person to check, not a verdict. ctsnare does not verify the logs it reads, and a campaign can be coincidence. [SECURITY.md](SECURITY.md) lists every request the product makes and what each one reveals.
+It is one binary that reads the logs directly: no relay service, no account, no API key.
 
-- **Log discovery**: the log set comes from Chrome's signed CT log list, verified, cached and backed by a copy built into the binary. Both log kinds are read: static (tiled) logs and RFC 6962 logs.
-- **Resume**: each log's position is stored, so a restart picks up what was logged while ctsnare was stopped.
-- **Scoring**: tiered brand and generic keywords plus punycode, homoglyph, typosquat, TLD, structure and certificate heuristics. `ctsnare score` explains any name's score signal by signal; `ctsnare rescore` replays stored hits under changed rules.
-- **Campaigns**: bursts of similar names from one issuer become one object with a stable id.
-- **Alerts**: new HIGH hits and new campaigns go to webhooks (JSON, optionally signed, or Slack format) and local commands. Nothing is sent until you configure a sink.
-- **Probing**: DNS, hosting provider and HTTP liveness for each new stored hit, never directly to a private address. Opt-in page title and favicon fingerprints, and re-checks of dark campaign members. `--no-enrich` turns all of it off.
-- **Links**: hits that share a fact (a certificate key, a favicon, a naming pattern, a page's form target or Telegram bot, a hosting network) are linked, and a shared value that returns after a quiet period can raise an alert.
-- **Pages, kits and cloaking**: opt-in saving of each live hit's page, phishing-kit rules matched against it, and a check for pages that answer a browser differently.
-- **Report, TUI and CLI**: a Markdown or JSON situation report, STIX 2.1 and MISP export, a live dashboard with explorer, network and campaign views, and composable `query` filters for scripts.
+| | |
+|---|---|
+| [![Feed: certificate names scored as they are issued](docs/screenshots/feed.png)](docs/screenshots/feed.png) | [![Explorer: stored hits sorted by score](docs/screenshots/explorer.png)](docs/screenshots/explorer.png) |
+| **Feed**: every name that scored, as it is issued | **Explorer**: the stored hits |
+| [![Network: stored sites grouped by shared address](docs/screenshots/network.png)](docs/screenshots/network.png) | [![Campaigns: bursts of similar names, with state and timeline](docs/screenshots/campaigns.png)](docs/screenshots/campaigns.png) |
+| **Network**: sites that share an address | **Campaigns**: bursts of similar names from one issuer |
+
+A hit is a lead for a person to check, not a verdict. ctsnare does not verify the logs it reads, and a campaign can be coincidence. [SECURITY.md](SECURITY.md) lists every request ctsnare makes and what each one reveals.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [The terminal UI](#the-terminal-ui)
+- [What a default run reads](#what-a-default-run-reads)
+- [Commands](#commands): [watch](#watching), [query](#querying), [campaigns](#campaigns), [score and rescore](#explaining-and-rescoring), [report](#reports), [alerts](#alerts), [probing](#probing-and-fingerprints), [links](#links-between-hits), [patterns](#naming-patterns), [pages, kits and cloaking](#saved-pages-kits-and-cloaking), [networks](#hosting-networks-and-neighbourhoods), [intel export](#exporting-intel)
+- [Scoring](#scoring)
+- [Configuration](#configuration): [example file](#complete-example), [every key](#top-level-keys), [keyword profiles](#keyword-profiles-tld-tiers-and-the-skip-list)
+- [Development](#development)
+
+## What it does
+
+- **Reads the logs itself.** The log set comes from Chrome's signed CT log list. Each log's position is stored, so a restart picks up what was logged while ctsnare was stopped.
+- **Scores every name.** Brand and generic keywords, plus punycode, homoglyph, typosquat, TLD, structure and certificate checks. `ctsnare score` explains any name's score signal by signal.
+- **Finds campaigns.** A burst of similar names from one issuer becomes one campaign with a state: staged, live or dark.
+- **Links sites.** Hits that share a certificate key, a favicon, a naming pattern, a form target, a Telegram bot or a hosting network are linked.
+- **Probes what it stores.** DNS and an HTTP request for each new hit, never to a private address. `--no-enrich` turns all probing off.
+- **Reads the pages, if you ask.** Opt-in page saving, phishing-kit rules matched against saved pages, and a check for pages that answer a browser differently.
+- **Sends alerts.** New HIGH hits and new campaigns go to webhooks or local commands. Nothing is sent until you configure a sink.
+- **Gets the data out.** `query` filters for scripts (table, JSON Lines, CSV), a Markdown or JSON report, and STIX 2.1 and MISP export.
 
 ## Quick start
 
@@ -30,7 +49,7 @@ ctsnare watch
 
 Before the first run, know what it contacts. By default `watch` reads the logs of two operators, Let's Encrypt and Google (see [What a default run reads](#what-a-default-run-reads)), and probes every new stored hit from your own address: a DNS lookup and an HTTP `HEAD` request that names ctsnare in its User-Agent. Add `--no-enrich` and no request goes to any name a certificate carries.
 
-`watch` opens the TUI, scores names against the `all` profile (crypto, phishing and AI-vendor keywords), and stores hits scoring 4 or more in `~/.local/share/ctsnare/ctsnare.db`. The first run on a database starts at the current end of each log, so hits appear as new certificates are logged; later runs resume where the last one stopped. Press `Tab` to cycle Live Feed, DB Explorer, Network and Campaigns, `?` for help, `q` to quit.
+`watch` opens the TUI, scores names against the `all` profile (crypto, phishing and AI-vendor keywords), and stores hits scoring 4 or more in `~/.local/share/ctsnare/ctsnare.db`. The first run on a database starts at the current end of each log, so hits appear as new certificates are logged; later runs resume where the last one stopped. Press `Tab` to move between the views, `?` for help and `q` to quit.
 
 ```bash
 # Headless (server, tmux, systemd): polls and stores until SIGINT or SIGTERM
@@ -51,18 +70,30 @@ ctsnare query --severity HIGH --since 24h --format json | jq -r '.Domain'
 
 Pre-built binaries for Linux, macOS and Windows are on the [Releases](https://github.com/ul0gic/ctsnare/releases) page. To build from source you need the Go version named in `go.mod` (1.27.5): `go build -o ctsnare ./cmd/ctsnare`.
 
-## Upgrading from 0.10
+## The terminal UI
 
-Behaviour you will notice after an upgrade:
+`ctsnare watch` opens four views, and `Tab` moves between them. The keys are the same in every view:
 
-- **The log set comes from Chrome's log list.** The three Google logs built into 0.10 no longer accept certificates, so 0.10 on defaults stored nothing new. A default run now reads the logs of Let's Encrypt and Google. `[[ct_logs]]` entries in your config file still replace the list, so remove any you copied from the 0.10 README (`argon2026h1` and the like) or that run reads only those.
-- **The default config file is read.** `~/.config/ctsnare/config.toml` now applies without `--config`. Settings in it that earlier runs ignored now take effect.
-- **Restarts resume.** Each log's position is stored every 10 seconds and at shutdown; `--backtrack` overrides it for one run.
-- **Skip and TLD entries match whole labels.** `paypal.com` on the skip list covers `paypal.com` and `www.paypal.com`, and no longer hides `login-paypal.com` or `fakepaypal.com`, which 0.10 left unscored. Expect more stored hits for brands on the skip list. An entry written `.example.com` or `*.example.com` now covers `example.com` too, and a TLD entry `ru` no longer matches `example.guru`. Names hidden before the upgrade were never stored, so `rescore` cannot bring them back; they are scored the next time a log carries them, or by a `watch --backtrack` run.
-- **Probing changed.** Only new stored hits are probed, once, where 0.10 probed every scored name once per log carrying it. A probe never connects directly to a private, loopback or reserved address, so a hit that resolves only to one is stored as not live.
-- **The database gains tables and columns** on the first open, and one index is built over the hits table. Stored hits are kept.
-- **`query --format json` gains five keys**: `CampaignID`, `CertNotAfter`, `LoggedAt`, `PageTitle`, `FaviconSHA256`. Existing keys are unchanged.
-- **A config file that defines alert sinks** is refused on Linux and macOS when its group or other users can write to it.
+| Key | Does |
+|---|---|
+| `↑` / `↓` (or `k` / `j`) | Move the highlight |
+| `Enter` | Open the highlighted row |
+| `Esc` | Go back one step, to the row you left |
+| `Tab` | Next view; from inside a drill-down, back to the top level |
+| `?` | Every key, and what each view and marker means |
+| `q` | Quit |
+
+The panel title is a breadcrumb of how you got there, such as `Campaigns › campaign 20 (8 names, GoDaddy.com, .top) › www.example.top`, and the bottom line says where `Esc` leads.
+
+**Feed** shows every certificate name that scored, as it is issued. `p` pauses it.
+
+**Explorer** lists the stored hits. `[L]` marks a site that answered a probe, and `~word` a name that looks like the word without spelling it. `s` sorts, `f` filters, `/` searches, `b` bookmarks, `Space` selects, `d` deletes a hit, `D` deletes the selection, `C` clears the database and `r` reloads. With a filter on and nothing to go back to, `Esc` clears it.
+
+**Detail** opens from any hit: its certificate, the signals behind its score, what a probe found, its campaign, and the other stored sites it is linked to. A link is listed only when another site shares the value; `Enter` on one lists those sites.
+
+**Network** lists IP addresses that two or more stored sites resolve to, CDN edges excluded. `Enter` lists the sites on an address.
+
+**Campaigns** lists bursts of similar names from one issuer, with the timeline of the highlighted campaign under the table. `Enter` lists a campaign's names. [Campaigns](#campaigns) explains the columns.
 
 ## What a default run reads
 
@@ -197,7 +228,7 @@ ctsnare query --cloaked --format json
 
 Filters combine with AND. `--fact kind:value` returns every hit carrying that fact, common ones included (see [Links](#links-between-hits)). `--cloaked` returns hits whose page differed between a browser read and the tool's read. `--since` takes Go durations plus a day suffix (`12h`, `7d`). `--signal` is repeatable. `--issuer` and `--provider` are case-insensitive substring matches. `--brand` matches a brand in any form (exact, `~typosquat`, `*homoglyph`). `--shared-ip` returns every name that resolved to that address. `--limit` defaults to 50.
 
-`query --format json` prints one object per line with Go field names (`Domain`, `Score`, `Severity`, …), as 0.10 did, plus the lower-case keys `held`, `last_live_at`, `cloak`, `cloak_reasons` and `cloak_checked_at`. Times that were never set print as `0001-01-01T00:00:00Z`. In CSV output a cell that starts with `=`, `+`, `-` or `@` is prefixed with `'` so a spreadsheet does not run it as a formula.
+`query --format json` prints one object per line with Go field names (`Domain`, `Score`, `Severity`, …), plus the lower-case keys `held`, `last_live_at`, `cloak`, `cloak_reasons` and `cloak_checked_at`. Times that were never set print as `0001-01-01T00:00:00Z`. In CSV output a cell that starts with `=`, `+`, `-` or `@` is prefixed with `'` so a spreadsheet does not run it as a formula.
 
 ### Campaigns
 
@@ -379,16 +410,6 @@ ctsnare intel --format misp --severity HIGH --org "Example CERT"
 
 Each name carries a note with its heuristic score (not a verdict), its signals, where it was seen and what its probe found. Addresses are written only for names found live, and values seen in a page are note lines, not objects. The export holds observations, not indicators a recipient's system would block on.
 
-### TUI keys
-
-`Tab` cycles the four views: Live Feed, DB Explorer, Network, Campaigns. `?` shows every key; `q` quits.
-
-- **Live Feed**: `p` pause, `j`/`k` scroll.
-- **DB Explorer**: `Enter` detail, `f` filter, `/` search, `s` sort, `b` bookmark, `Space`/`a`/`A` select, `d`/`D` delete, `C` clear the database, `r` reload, `Esc` back. A resolved-IP column appears in wide terminals.
-- **Detail**: the Scoring section lists held signals (`first-seen`, `bad-neighborhood`) with their points. The Links section lists the hit's facts and how many hits share each; `n`/`N` picks the next or previous link and `Enter` opens the explorer on the hits that share it. A `common` link opens no list.
-- **Network**: shared-IP clusters (two or more names on one address, CDN edges excluded). `Enter` opens the explorer on that address's names; `r` reloads.
-- **Campaigns**: the campaigns in the database with a State column, and under the table the timeline of the campaign under the cursor. `Enter` opens the explorer on that campaign's hits; `r` reloads.
-
 ## Scoring
 
 Every name in a certificate is scored on its own; the total maps to a severity. Each heuristic adds a stable signal key, stored with the hit and filterable with `query --signal`.
@@ -430,7 +451,7 @@ Held signals are added to a stored hit outside its certificate's score and stay 
 
 ## Configuration
 
-ctsnare runs with no configuration. Settings come from defaults, then the config file, then flags, each overriding the last. The file is `~/.config/ctsnare/config.toml` (`$XDG_CONFIG_HOME/ctsnare/config.toml` when that is set), or the path given with `--config`. Durations are Go duration strings (`"90s"`, `"2m"`, `"6h"`). A key that is out of range stops the command with `Error: loading config: <key>: <reason>`.
+ctsnare runs with no configuration, and it does not create a config file: write one only when you want to change a default. Settings come from defaults, then the config file, then flags, each overriding the last. The file is `~/.config/ctsnare/config.toml` (`$XDG_CONFIG_HOME/ctsnare/config.toml` when that is set), or the path given with `--config`. Durations are Go duration strings (`"90s"`, `"2m"`, `"6h"`). A key that is out of range stops the command with `Error: loading config: <key>: <reason>`.
 
 ### Before you edit the file
 
@@ -663,31 +684,6 @@ Each sink needs a `name`, unique across all sinks; it is the only part of a sink
 
 `[skip_overrides]` has `additions` and `removals`, written for you by `ctsnare skip add` and `ctsnare skip remove`. A profile's own `skip_suffixes` key is ignored.
 
-## How it works
-
-```mermaid
-flowchart TD
-    LL["Chrome's signed log list\n(refreshed when a day old, verified, cached)"] -->|"log set"| P
-    LOGS["CT logs\nstatic tiles · RFC 6962"] -->|"checkpoints, tiles, get-entries"| P
-
-    P["Pollers, one per log\n(internal/poller, internal/tilelog)\nposition stored every 10 s"] -->|"names from each certificate"| S
-    S["Scoring\n(internal/scoring)\nprofile keywords + heuristics"]
-    S -->|"score 1-3"| F["Live feed only"]
-    S -->|"score 4+"| DB[("SQLite\n(internal/storage)")]
-
-    DB -->|"new stored hit"| E["Probes\n(internal/enrichment)\nDNS · HTTP HEAD · fingerprint"]
-    E --> DB
-    DB -->|"every 60 s, last 6 h"| C["Campaign pass\n(internal/campaign)"]
-    C --> DB
-    DB -->|"hit_new, campaign_new, campaign_live"| A["Alerts\n(internal/alert)\nwebhooks · commands"]
-    DB --> UI["TUI · query · report"]
-```
-
-- Probes and alerts each have a bounded queue; when one is full, new work is dropped rather than holding up the log reads.
-- The same name seen again updates its row, which then describes the latest certificate seen for it.
-- A log's stored position only moves past entries ctsnare received, so a log that reports a false size cannot make a restart skip entries.
-- SQLite is pure Go (`modernc.org/sqlite`) in WAL mode: no CGo and no system libraries.
-
 ## Development
 
 Requires the Go version in `go.mod` and [golangci-lint](https://golangci-lint.run/usage/install/).
@@ -699,6 +695,8 @@ make check    # build + vet + lint
 ```
 
 Other targets: `make build`, `make lint`, `make fmt`, `make vet`, `make clean`.
+
+Changes reach `main` through a pull request, which must pass lint, vet with a build for every released platform, and `govulncheck`. A merge that changes the `VERSION` file tags that version and publishes the release; any other merge releases nothing.
 
 ## License
 

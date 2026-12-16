@@ -181,13 +181,15 @@ func (m FeedModel) feedContentWidth() int {
 	return w
 }
 
+const feedTitle = "Live Feed ── every certificate name that scored, as it is issued ── open one from Explorer"
+
 func (m FeedModel) renderFeedPanel() string {
 	feedContent := m.viewport.View()
 	hasSidebar := m.width >= keywordSidebarMin && len(m.topKeywords) > 0
 
 	if hasSidebar {
 		feedPanelWidth := m.width - sidebarPanelWidth
-		feedBox := renderTitledPanel("Live Feed", feedContent, feedPanelWidth)
+		feedBox := renderTitledPanel(feedTitle, feedContent, feedPanelWidth)
 
 		sidebarContent := m.renderSidebarContent()
 		sidebarBox := renderTitledPanel("Top Keywords", sidebarContent, sidebarPanelWidth)
@@ -195,7 +197,7 @@ func (m FeedModel) renderFeedPanel() string {
 		return lipgloss.JoinHorizontal(lipgloss.Top, feedBox, sidebarBox)
 	}
 
-	return renderTitledPanel("Live Feed", feedContent, m.width)
+	return renderTitledPanel(feedTitle, feedContent, m.width)
 }
 
 func (m FeedModel) renderStatsPanel() string {
@@ -226,7 +228,7 @@ func (m FeedModel) renderHelpBar() string {
 	sep := StyleHelpDesc.Render("  ")
 	help := StyleHelpKey.Render("Tab") + StyleHelpDesc.Render("=views") + sep +
 		StyleHelpKey.Render("p") + StyleHelpDesc.Render("=pause") + sep +
-		StyleHelpKey.Render("j/k") + StyleHelpDesc.Render("=scroll") + sep +
+		StyleHelpKey.Render("↑/↓") + StyleHelpDesc.Render("=scroll") + sep +
 		StyleHelpKey.Render("?") + StyleHelpDesc.Render("=help") + sep +
 		StyleHelpKey.Render("q") + StyleHelpDesc.Render("=quit")
 	return " " + help
@@ -300,7 +302,7 @@ func (m FeedModel) renderHitLine(hit domain.Hit) string {
 	if m.width >= 80 {
 		kw := strings.Join(hit.Keywords, ",")
 		if kw == "" {
-			kw = "—"
+			kw = "-"
 		}
 		kwWidth := 22
 		kw = truncate(kw, kwWidth)

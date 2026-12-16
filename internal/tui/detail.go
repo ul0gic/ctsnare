@@ -1,5 +1,5 @@
-// Does:  Shows one hit's full record and links in a scrolling panel, with drill-downs to its subdomains and a link's hits.
-// Holds: A common link never opens the explorer, and the subdomain drill-down needs a count of more than one hit.
+// Does:  Shows one hit's full record in a scrolling panel, with a highlighted list of the links and subdomains that open other hits.
+// Holds: Only a row that leads to at least one other stored hit can be highlighted or opened.
 
 package tui
 
@@ -27,16 +27,22 @@ type DetailModel struct {
 	subdomainCount int
 	countLoaded    bool
 	facts          []link.Count
-	// Does:  Indexes the link chosen with n and N into facts; -1 while none is chosen.
-	factCursor int
+	// Does:  Indexes the highlighted row into openable().
+	cursor     int
 	statusText string
+	trail      []string
+}
+
+// Does:  Names one row Enter can open: a link by its index in facts, or the subdomain list.
+type detailRow struct {
+	fact       int
+	subdomains bool
 }
 
 func NewDetailModel(hit domain.Hit, store Store) DetailModel {
 	return DetailModel{
-		hit:        hit,
-		store:      store,
-		factCursor: -1,
+		hit:   hit,
+		store: store,
 	}
 }
 
@@ -63,7 +69,7 @@ func (m DetailModel) Update(msg tea.Msg) (DetailModel, tea.Cmd) {
 		if msg.Domain == m.hit.Domain {
 			m.facts = msg.Facts
 			m.statusText = msg.Failed
-			m.factCursor = -1
+			m.cursor = 0
 			m.refresh()
 		}
 		return m, nil
@@ -105,68 +111,82 @@ func (m DetailModel) resize(msg tea.WindowSizeMsg) DetailModel {
 	return m
 }
 
-// Does:  Redraws the content and scrolls the chosen link into view.
+// Does:  Redraws the content, keeping the scroll position.
 func (m *DetailModel) refresh() {
 	if !m.ready {
 		return
 	}
+	content, _ := m.renderContent()
+	m.viewport.SetContent(content)
+}
+
+// Does:  Lists the rows Enter can open, in the order they are drawn.
+func (m DetailModel) openable() []detailRow {
+	var rows []detailRow
+	for i, c := range m.facts {
+		if c.Hits > 1 && !factIsCommon(c) {
+			rows = append(rows, detailRow{fact: i})
+		}
+	}
+	if m.hasSubdomains() {
+		rows = append(rows, detailRow{subdomains: true})
+	}
+	return rows
+}
+
+func (m DetailModel) hasSubdomains() bool {
+	return m.countLoaded && m.subdomainCount > 1 && m.hit.BaseDomain != ""
+}
+
+func (m DetailModel) handleKey(msg tea.KeyPressMsg) (handled bool, model DetailModel, cmd tea.Cmd) {
+	switch msg.String() {
+	case "up", "k":
+		return m.moveRow(-1)
+	case "down", "j":
+		return m.moveRow(1)
+	case "enter":
+		rows := m.openable()
+		if m.cursor < len(rows) {
+			return true, m, m.openRow(rows[m.cursor])
+		}
+		return true, m, nil
+	}
+	return false, m, nil
+}
+
+// Does:  Moves the highlight one row and scrolls it into view; past either end the key scrolls the page instead.
+func (m DetailModel) moveRow(step int) (handled bool, model DetailModel, cmd tea.Cmd) {
+	next := m.cursor + step
+	if next < 0 || next >= len(m.openable()) {
+		return false, m, nil
+	}
+	m.cursor = next
 	content, chosenLine := m.renderContent()
 	m.viewport.SetContent(content)
 	if chosenLine >= 0 {
 		m.viewport.EnsureVisible(chosenLine, 0, 0)
 	}
+	return true, m, nil
 }
 
-func (m DetailModel) handleKey(msg tea.KeyPressMsg) (handled bool, model DetailModel, cmd tea.Cmd) {
-	switch msg.String() {
-	case "esc", "q":
-		return true, m, func() tea.Msg { return SwitchViewMsg{View: viewExplorer} }
-	case "n":
-		return true, m.moveFact(1), nil
-	case "N":
-		return true, m.moveFact(-1), nil
-	case "enter":
-		if m.factCursor >= 0 {
-			model, cmd := m.pivotFact()
-			return true, model, cmd
-		}
-		if m.countLoaded && m.subdomainCount > 1 && m.hit.BaseDomain != "" {
-			baseDomain := m.hit.BaseDomain
-			fromDomain := m.hit.Domain
-			return true, m, func() tea.Msg {
-				return ShowSubdomainsMsg{BaseDomain: baseDomain, FromDomain: fromDomain}
-			}
+func (m DetailModel) openRow(row detailRow) tea.Cmd {
+	if row.subdomains {
+		baseDomain, fromDomain := m.hit.BaseDomain, m.hit.Domain
+		return func() tea.Msg {
+			return ShowSubdomainsMsg{BaseDomain: baseDomain, FromDomain: fromDomain, Label: "names under " + baseDomain}
 		}
 	}
-	return false, m, nil
-}
-
-func (m DetailModel) moveFact(step int) DetailModel {
-	n := len(m.facts)
-	if n == 0 {
-		return m
-	}
-	switch {
-	case m.factCursor >= 0:
-		m.factCursor = (m.factCursor + step + n) % n
-	case step > 0:
-		m.factCursor = 0
-	default:
-		m.factCursor = n - 1
-	}
-	m.statusText = ""
-	m.refresh()
-	return m
-}
-
-func (m DetailModel) pivotFact() (DetailModel, tea.Cmd) {
-	c := m.facts[m.factCursor]
-	if factIsCommon(c) {
-		m.statusText = fmt.Sprintf("common link: more than %d hits carry it, so it opens no list", link.MaxHits)
-		return m, nil
-	}
+	c := m.facts[row.fact]
 	kind, value := string(c.Fact.Kind()), c.Fact.Value()
-	return m, func() tea.Msg { return ShowFactMsg{Kind: kind, Value: value} }
+	label := factLabel(c) + " " + truncate(value, 16)
+	return func() tea.Msg { return ShowFactMsg{Kind: kind, Value: value, Label: label} }
+}
+
+func factLabel(c link.Count) string {
+	if info, ok := link.Info(c.Fact.Kind()); ok {
+		return info.Label
+	}
+	return string(c.Fact.Kind())
 }
 
 // Why: HitFacts stops counting at MaxHits + 1, which is how storage marks a fact as common.
@@ -184,18 +204,19 @@ func (m DetailModel) View() string {
 	contentPanel := renderTitledPanel(panelTitle, m.viewport.View(), m.width)
 
 	sep := StyleHelpDesc.Render("  ")
-	helpBar := " " + StyleHelpKey.Render("Esc") + StyleHelpDesc.Render("=back") + sep +
-		StyleHelpKey.Render("j/k") + StyleHelpDesc.Render("=scroll")
-
-	if len(m.facts) > 0 {
-		helpBar += sep + StyleHelpKey.Render("n/N") + StyleHelpDesc.Render("=links")
+	back := "=back"
+	if hint := backHint(m.trail); hint != "" {
+		back = hint
 	}
-	switch {
-	case m.factCursor >= 0:
-		helpBar += sep + StyleHelpKey.Render("Enter") + StyleHelpDesc.Render("=link's hits")
-	case m.countLoaded && m.subdomainCount > 1:
-		helpBar += sep + StyleHelpKey.Render("Enter") + StyleHelpDesc.Render("=subdomains")
+	helpBar := " " + StyleHelpKey.Render("Esc") + StyleHelpDesc.Render(back) + sep
+	if len(m.openable()) > 0 {
+		helpBar += StyleHelpKey.Render("↑/↓") + StyleHelpDesc.Render("=pick a row") + sep +
+			StyleHelpKey.Render("Enter") + StyleHelpDesc.Render("=open the sites on that row") + sep
+	} else {
+		helpBar += StyleHelpKey.Render("↑/↓") + StyleHelpDesc.Render("=scroll") + sep
 	}
+	helpBar += StyleHelpKey.Render("PgUp/PgDn") + StyleHelpDesc.Render("=scroll") + sep +
+		StyleHelpKey.Render("?") + StyleHelpDesc.Render("=help")
 
 	return lipgloss.JoinVertical(lipgloss.Left, tabBar, contentPanel, helpBar)
 }
@@ -208,7 +229,7 @@ func (m DetailModel) buildPanelTitle() string {
 	}
 
 	sevStyle := SeverityStyle(string(m.hit.Severity))
-	parts = append(parts, sevStyle.Render(m.hit.Domain))
+	parts = append(parts, renderTrail(m.trail, sevStyle.Render(m.hit.Domain), max(20, m.width-30)))
 
 	title := strings.Join(parts, " ")
 
@@ -250,15 +271,20 @@ func (m DetailModel) renderContent() (content string, chosenLine int) {
 	m.renderSANs(&b, sepWidth)
 	m.renderEnrichment(&b, sepWidth)
 	m.renderCampaignAndPage(&b, sepWidth)
-	chosenLine = m.renderLinks(&b, sepWidth)
+	rows := m.openable()
+	chosenLine = m.renderLinks(&b, sepWidth, rows)
 
-	if m.countLoaded && m.subdomainCount > 1 && m.hit.BaseDomain != "" {
+	if m.hasSubdomains() {
 		b.WriteString("\n")
-		b.WriteString("  " + lipgloss.NewStyle().Bold(true).Render("Related Subdomains") + "\n")
+		b.WriteString("  " + lipgloss.NewStyle().Bold(true).Render("Names under the same domain") + "\n")
 		b.WriteString("  " + renderDottedSep(sepWidth) + "\n")
-		b.WriteString(renderField("Base Domain", m.hit.BaseDomain))
-		countStr := fmt.Sprintf("%d (Enter to view)", m.subdomainCount)
-		b.WriteString(renderField("Subdomains", countStr))
+		text := fmt.Sprintf("%d stored names under %s", m.subdomainCount, m.hit.BaseDomain)
+		if m.cursor == len(rows)-1 {
+			chosenLine = strings.Count(b.String(), "\n")
+			b.WriteString("  " + StyleRowChosen.Render("> "+text) + "\n")
+		} else {
+			b.WriteString("    " + text + "\n")
+		}
 	}
 
 	b.WriteString("\n")
@@ -369,32 +395,39 @@ func (m DetailModel) renderCampaignAndPage(b *strings.Builder, sepWidth int) {
 	}
 }
 
-// Does:  Writes the Links section and returns the content line of the chosen link, or -1 when none is chosen.
-func (m DetailModel) renderLinks(b *strings.Builder, sepWidth int) int {
+// Does:  Writes the links that lead to other stored sites and returns the content line of the highlighted one, or -1.
+func (m DetailModel) renderLinks(b *strings.Builder, sepWidth int, rows []detailRow) int {
 	if len(m.facts) == 0 {
 		return -1
 	}
 
 	b.WriteString("\n")
-	b.WriteString("  " + lipgloss.NewStyle().Bold(true).Render("Links") + "\n")
+	b.WriteString("  " + lipgloss.NewStyle().Bold(true).Render("Other sites linked to this one") + "\n")
 	b.WriteString("  " + renderDottedSep(sepWidth) + "\n")
+	b.WriteString("  " + StyleHelpDesc.Render("Stored sites that share something with this one. A shared value is a lead, not proof.") + "\n")
 
-	chosenLine := -1
+	chosenLine, shown := -1, 0
 	for i, c := range m.facts {
-		label := string(c.Fact.Kind())
-		if info, ok := link.Info(c.Fact.Kind()); ok {
-			label = info.Label
+		if c.Hits <= 1 {
+			continue
 		}
-		count := fmt.Sprintf("%d hits", c.Hits)
+		shown++
+		value := truncate(c.Fact.Value(), 24)
 		if factIsCommon(c) {
-			count = "common"
+			text := fmt.Sprintf("%-28s  more than %d sites, too common to list  %s", factLabel(c), link.MaxHits, value)
+			b.WriteString("    " + StyleHelpDesc.Render(text) + "\n")
+			continue
 		}
-		marker := "  "
-		if i == m.factCursor {
-			marker = "> "
+		text := fmt.Sprintf("%-28s  %d other sites  %s", factLabel(c), c.Hits-1, value)
+		if m.cursor < len(rows) && !rows[m.cursor].subdomains && rows[m.cursor].fact == i {
 			chosenLine = strings.Count(b.String(), "\n")
+			b.WriteString("  " + StyleRowChosen.Render("> "+text) + "\n")
+		} else {
+			b.WriteString("    " + text + "\n")
 		}
-		fmt.Fprintf(b, "  %s%s  %-24s  %s\n", marker, StyleHelpKey.Width(28).Render(label), truncate(c.Fact.Value(), 24), count)
+	}
+	if shown == 0 {
+		b.WriteString("    " + StyleHelpDesc.Render("None yet: nothing else stored shares this site's key, page or host.") + "\n")
 	}
 	return chosenLine
 }

@@ -54,6 +54,11 @@ var StyleHelpKey = lipgloss.NewStyle().
 var StyleHelpDesc = lipgloss.NewStyle().
 	Foreground(colorMuted)
 
+var StyleRowChosen = lipgloss.NewStyle().
+	Bold(true).
+	Foreground(colorStatusBg).
+	Background(colorText)
+
 var StyleTitle = lipgloss.NewStyle().
 	Bold(true).
 	Padding(0, 1)

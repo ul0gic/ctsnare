@@ -1,5 +1,5 @@
-// Does:  Routes each message to the view that owns it and draws the active view or overlay full-screen.
-// Holds: Size and palette changes reach every mounted view, and store results reach their view even off-screen.
+// Does:  Routes each message to the view that owns it, keeps the trail of places drilled through, and draws the active view.
+// Holds: Every drill-down pushes the place it left, and Esc pops exactly one, restoring that place as it was.
 
 package tui
 
@@ -33,9 +33,21 @@ type Store interface {
 	link.Store
 }
 
+// Does:  Records one place the user drilled out of, with what is needed to show it again.
+type navFrame struct {
+	view  int
+	label string
+	// Does:  Hold the explorer under a detail view, which a link's drill-down replaces: its filter, name and row.
+	filter domain.QueryFilter
+	place  string
+	cursor int
+	hit    domain.Hit
+}
+
 type AppModel struct {
 	activeView  int
 	prevView    int
+	back        []navFrame
 	feed        FeedModel
 	explorer    ExplorerModel
 	network     NetworkModel
@@ -163,37 +175,16 @@ func (m AppModel) handleStreamMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m AppModel) handleNavMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case ShowSubdomainsMsg:
-		m.activeView = viewExplorer
-		m.detail = nil
-		return m, m.explorer.SetFilter(domain.QueryFilter{
-			BaseDomain: msg.BaseDomain,
-			Limit:      500,
-		})
+		return m.drill(msg.Label, domain.QueryFilter{BaseDomain: msg.BaseDomain, Limit: 500})
 
 	case ShowClusterMsg:
-		m.activeView = viewExplorer
-		m.detail = nil
-		return m, m.explorer.SetFilter(domain.QueryFilter{
-			SharedIP: msg.IP,
-			Limit:    500,
-		})
+		return m.drill(msg.Label, domain.QueryFilter{SharedIP: msg.IP, Limit: 500})
 
 	case ShowCampaignMsg:
-		m.activeView = viewExplorer
-		m.detail = nil
-		return m, m.explorer.SetFilter(domain.QueryFilter{
-			CampaignID: msg.ID,
-			Limit:      500,
-		})
+		return m.drill(msg.Label, domain.QueryFilter{CampaignID: msg.ID, Limit: 500})
 
 	case ShowFactMsg:
-		m.activeView = viewExplorer
-		m.detail = nil
-		return m, m.explorer.SetFilter(domain.QueryFilter{
-			FactKind:  msg.Kind,
-			FactValue: msg.Value,
-			Limit:     500,
-		})
+		return m.drill(msg.Label, domain.QueryFilter{FactKind: msg.Kind, FactValue: msg.Value, Limit: 500})
 
 	case SwitchViewMsg:
 		m.activeView = msg.View
@@ -208,6 +199,7 @@ func (m AppModel) handleNavMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case FilterAppliedMsg:
 		m.activeView = viewExplorer
 		m.filter = nil
+		m.explorer.place = ""
 		return m, m.explorer.SetFilter(msg.Filter)
 
 	case FilterCancelledMsg:
@@ -219,13 +211,100 @@ func (m AppModel) handleNavMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m AppModel) showDetail(msg ShowDetailMsg) (tea.Model, tea.Cmd) {
-	d := NewDetailModel(msg.Hit, m.store)
+	m.back = append(m.back, m.frame())
+	return m.openDetail(msg.Hit)
+}
+
+func (m AppModel) openDetail(hit domain.Hit) (tea.Model, tea.Cmd) {
+	d := NewDetailModel(hit, m.store)
 	d.width = m.width
 	d.height = m.height
 	m.detail = &d
 	m.activeView = viewDetail
 	*m.detail, _ = m.detail.Update(tea.WindowSizeMsg{Width: m.width, Height: m.height})
+	m.syncTrail()
 	return m, m.detail.Init()
+}
+
+// Does:  Describes the active view as a place Esc can return to.
+func (m AppModel) frame() navFrame {
+	f := navFrame{view: m.activeView}
+	switch m.activeView {
+	case viewExplorer:
+		f.label = m.explorer.placeLabel()
+	case viewNetwork:
+		f.label = "Network"
+	case viewCampaigns:
+		f.label = "Campaigns"
+	case viewDetail:
+		if m.detail != nil {
+			f.label = m.detail.hit.Domain
+			f.hit = m.detail.hit
+		}
+		f.filter = m.explorer.filter
+		f.place = m.explorer.place
+		f.cursor = m.explorer.table.Cursor()
+	default:
+		f.label = "Feed"
+	}
+	return f
+}
+
+// Does:  Leaves the active view for the explorer listing one thing's hits, remembering the view left.
+func (m AppModel) drill(label string, f domain.QueryFilter) (tea.Model, tea.Cmd) {
+	m.back = append(m.back, m.frame())
+	m.activeView = viewExplorer
+	m.detail = nil
+	m.explorer.place = label
+	cmd := m.explorer.SetFilter(f)
+	m.syncTrail()
+	return m, cmd
+}
+
+// Does:  Returns to the place last drilled out of; with none left, clears the explorer's filter.
+func (m AppModel) goBack() (tea.Model, tea.Cmd) {
+	if len(m.back) == 0 {
+		if m.activeView != viewExplorer || !m.explorer.hasFilter() {
+			return m, nil
+		}
+		m.explorer.place = ""
+		return m, m.explorer.SetFilter(domain.QueryFilter{})
+	}
+
+	f := m.back[len(m.back)-1]
+	m.back = m.back[:len(m.back)-1]
+
+	if f.view == viewDetail {
+		m.explorer.place = f.place
+		m.explorer.restoreCursor = f.cursor
+		reload := m.explorer.SetFilter(f.filter)
+		model, open := m.openDetail(f.hit)
+		return model, tea.Batch(reload, open)
+	}
+
+	var cmd tea.Cmd
+	// Why: A list drilled into from another tab is that tab's detail, so leaving it returns the explorer to all hits.
+	if m.activeView == viewExplorer && f.view != viewExplorer {
+		m.explorer.place = ""
+		cmd = m.explorer.SetFilter(domain.QueryFilter{})
+	}
+	m.detail = nil
+	m.activeView = f.view
+	m.syncTrail()
+	return m, cmd
+}
+
+// Does:  Hands the views the names of the places behind them, for the breadcrumb and the Esc hint.
+func (m *AppModel) syncTrail() {
+	trail := make([]string, 0, len(m.back))
+	for _, f := range m.back {
+		trail = append(trail, f.label)
+	}
+	m.explorer.trail = trail
+	if m.detail != nil {
+		m.detail.trail = trail
+		m.detail.refresh()
+	}
 }
 
 func (m AppModel) delegateToView(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -321,7 +400,23 @@ func (m AppModel) handleGlobalKey(msg tea.KeyPressMsg) (handled bool, model tea.
 	return false, m, nil
 }
 
+// Why: The filter overlay and the explorer's confirm prompt each use Esc to cancel themselves.
+func (m AppModel) escGoesBack() bool {
+	switch m.activeView {
+	case viewFilter:
+		return false
+	case viewExplorer:
+		return m.explorer.confirmAction == ""
+	}
+	return true
+}
+
 func (m AppModel) handleOverlayKey(msg tea.KeyPressMsg) (handled bool, model tea.Model, cmd tea.Cmd) {
+	if key.Matches(msg, m.keys.Escape) && m.escGoesBack() {
+		model, cmd := m.goBack()
+		return true, model, cmd
+	}
+
 	// Why: ? is typeable in the filter overlay, so it opens help only outside it.
 	if key.Matches(msg, m.keys.Help) && m.activeView != viewFilter {
 		m.prevView = m.activeView
@@ -355,6 +450,13 @@ func (m AppModel) openFilterOverlay() AppModel {
 }
 
 func (m AppModel) handleTab() (handled bool, model tea.Model, cmd tea.Cmd) {
+	// Why: Tab leaves a drill-down for the top level, so nothing drilled stays behind as a hidden filter.
+	if len(m.back) > 0 {
+		m.back = nil
+		m.explorer.place = ""
+		m.explorer.clearFilter()
+		m.syncTrail()
+	}
 	switch m.activeView {
 	case viewFeed:
 		m.activeView = viewExplorer
@@ -449,10 +551,17 @@ func renderHelpOverlay(keys KeyMap, width, height int) string {
 		b.WriteByte('\n')
 	}
 
+	b.WriteString(StyleTitle.Render("What the views show") + "\n\n")
+	for _, line := range helpLegend {
+		b.WriteString(StyleHelpKey.Render(fmt.Sprintf("%-10s", line[0])))
+		b.WriteString(StyleHelpDesc.Render(line[1]))
+		b.WriteByte('\n')
+	}
+
 	footer := StyleHelpKey.Render("?/esc/q") + StyleHelpDesc.Render(" close")
 	content := lipgloss.JoinVertical(lipgloss.Left, title, "", strings.TrimRight(b.String(), "\n"), "", footer)
 
-	panelWidth := 40
+	panelWidth := 86
 	if width > 0 && width < panelWidth+4 {
 		panelWidth = width - 4
 	}
@@ -462,6 +571,40 @@ func renderHelpOverlay(keys KeyMap, width, height int) string {
 		lipgloss.Center, lipgloss.Center,
 		StyleBorder.Width(panelWidth+2).Padding(1, 2).Render(content),
 	)
+}
+
+var helpLegend = [][2]string{
+	{"Feed", "every certificate name that scored, as it is issued"},
+	{"Explorer", "the stored hits; Enter opens one, Esc goes back"},
+	{"Network", "IP addresses that two or more hits resolve to"},
+	{"Campaigns", "bursts of similar names issued together by one issuer"},
+	{"[L]", "the site answered when it was probed"},
+	{"~word", "the name looks like the word without spelling it exactly"},
+	{"Shape", "what a campaign's names look like: alnum:5 is 5 letters and digits"},
+	{"State", "staged: none answers yet; live: one answers; dark: none answers now"},
+	{"Links", "other stored sites that share a key, page, kit or host with a hit"},
+}
+
+// Does:  Joins the places behind a view and the view itself into a breadcrumb, dropping the oldest when it is too wide.
+func renderTrail(trail []string, here string, maxWidth int) string {
+	parts := append(append([]string{}, trail...), here)
+	for len(parts) > 1 && lipgloss.Width(strings.Join(parts, " › ")) > maxWidth {
+		parts = parts[1:]
+		parts[0] = "… › " + strings.TrimPrefix(parts[0], "… › ")
+	}
+	return strings.Join(parts, " › ")
+}
+
+// Does:  Draws the one dim line under a panel's title that says what the view lists.
+func renderExplain(text string, width int) string {
+	return " " + StyleHelpDesc.Render(truncate(text, max(1, width-4)))
+}
+
+func backHint(trail []string) string {
+	if len(trail) == 0 {
+		return ""
+	}
+	return "=back to " + truncate(trail[len(trail)-1], 24)
 }
 
 func renderTabBar(activeView, width int, extra string) string {

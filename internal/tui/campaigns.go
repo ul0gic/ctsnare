@@ -80,8 +80,8 @@ func (m CampaignsModel) Update(msg tea.Msg) (CampaignsModel, tea.Cmd) {
 func (m CampaignsModel) resize(msg tea.WindowSizeMsg) CampaignsModel {
 	m.width = msg.Width
 	m.height = msg.Height
-	// Why: Tab bar (3), panel borders (2), table header (2), help bar (1) and the timeline take the rest.
-	tableHeight := m.height - 8 - campaignTimelineLines
+	// Why: Tab bar (3), panel borders (2), the explaining line (1), table header (2), help bar (1) and the timeline take the rest.
+	tableHeight := m.height - 9 - campaignTimelineLines
 	if tableHeight < 3 {
 		tableHeight = 3
 	}
@@ -125,8 +125,9 @@ func (m CampaignsModel) openCampaign() (CampaignsModel, tea.Cmd) {
 	if row < 0 || row >= len(m.campaigns) {
 		return m, nil
 	}
-	id := m.campaigns[row].ID
-	return m, func() tea.Msg { return ShowCampaignMsg{ID: id} }
+	c := m.campaigns[row]
+	label := fmt.Sprintf("campaign %d (%d names, %s, .%s)", c.ID, c.BaseDomainCount, textOrDash(c.Issuer), textOrDash(c.Suffix))
+	return m, func() tea.Msg { return ShowCampaignMsg{ID: c.ID, Label: label} }
 }
 
 func (m CampaignsModel) reload() (CampaignsModel, tea.Cmd) {
@@ -147,7 +148,8 @@ func (m CampaignsModel) View() string {
 	tabExtra := StyleHelpDesc.Render(m.countText()) + " " + StyleHelpDesc.Render(formatClock())
 	tabBar := renderTabBar(viewCampaigns, m.width, tabExtra)
 
-	body := lipgloss.JoinVertical(lipgloss.Left, m.table.View(), m.renderTimeline())
+	explain := renderExplain("Bursts of similar names from one issuer. staged = none answers yet, live = one answers, dark = none answers now. Shape = what the names look like.", m.width)
+	body := lipgloss.JoinVertical(lipgloss.Left, explain, m.table.View(), m.renderTimeline())
 	switch {
 	case m.failed:
 		body = m.renderHint("Campaigns could not be read from the database. Press r to try again.")
@@ -188,7 +190,8 @@ func campaignTimeline(c domain.Campaign) string {
 		}
 		parts = append(parts, live)
 	}
-	if !c.LastLive.IsZero() {
+	// Why: The live mark is written just after the probe that earned it, so an earlier last-live time is that same probe.
+	if c.LastLive.After(c.LiveSince) {
 		parts = append(parts, "last seen live "+formatSeen(c.LastLive))
 	}
 	state := "state " + c.State()
@@ -237,9 +240,9 @@ func (m CampaignsModel) renderHelpBar() string {
 	kv := func(k, v string) string {
 		return StyleHelpKey.Render(k) + StyleHelpDesc.Render(v)
 	}
-	help := kv("Tab", "=views") + sep +
-		kv("Enter", "=hits") + sep +
-		kv("j/k", "=move") + sep +
+	help := kv("Enter", "=list the campaign's names") + sep +
+		kv("↑/↓", "=move") + sep +
+		kv("Tab", "=views") + sep +
 		kv("r", "=reload") + sep +
 		kv("?", "=help") + sep +
 		kv("q", "=quit")
@@ -296,7 +299,7 @@ func (m CampaignsModel) campaignToRow(c domain.Campaign) table.Row {
 
 func textOrDash(s string) string {
 	if s == "" {
-		return "—"
+		return "-"
 	}
 	return s
 }
@@ -312,7 +315,7 @@ func formatSeen(t time.Time) string {
 
 func formatSeenIn(t time.Time, layout string) string {
 	if t.IsZero() {
-		return "—"
+		return "-"
 	}
 	return t.UTC().Format(layout)
 }

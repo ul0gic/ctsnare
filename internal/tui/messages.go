@@ -71,6 +71,7 @@ type SubdomainCountMsg struct {
 type ShowSubdomainsMsg struct {
 	BaseDomain string
 	FromDomain string
+	Label      string
 }
 
 type ClustersLoadedMsg struct {
@@ -78,7 +79,8 @@ type ClustersLoadedMsg struct {
 }
 
 type ShowClusterMsg struct {
-	IP string
+	IP    string
+	Label string
 }
 
 type CampaignsLoadedMsg struct {
@@ -87,7 +89,8 @@ type CampaignsLoadedMsg struct {
 }
 
 type ShowCampaignMsg struct {
-	ID int64
+	ID    int64
+	Label string
 }
 
 type FactsLoadedMsg struct {
@@ -100,4 +103,5 @@ type FactsLoadedMsg struct {
 type ShowFactMsg struct {
 	Kind  string
 	Value string
+	Label string
 }

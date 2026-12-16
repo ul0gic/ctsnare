@@ -26,10 +26,6 @@ type KeyMap struct {
 	DeselectAll   key.Binding
 	ConfirmDelete key.Binding
 	Pause         key.Binding
-	NetworkDrill  key.Binding
-	CampaignDrill key.Binding
-	LinkMove      key.Binding
-	LinkPivot     key.Binding
 }
 
 func DefaultKeyMap() KeyMap {
@@ -56,11 +52,11 @@ func DefaultKeyMap() KeyMap {
 		),
 		Enter: key.NewBinding(
 			key.WithKeys("enter"),
-			key.WithHelp("enter", "select"),
+			key.WithHelp("enter", "open the highlighted row"),
 		),
 		Escape: key.NewBinding(
 			key.WithKeys("esc"),
-			key.WithHelp("esc", "back"),
+			key.WithHelp("esc", "back one step; in Explorer, clear the filter"),
 		),
 		Clear: key.NewBinding(
 			key.WithKeys("C"),
@@ -72,11 +68,11 @@ func DefaultKeyMap() KeyMap {
 		),
 		Up: key.NewBinding(
 			key.WithKeys("up", "k"),
-			key.WithHelp("k/up", "up"),
+			key.WithHelp("↑ or k", "up"),
 		),
 		Down: key.NewBinding(
 			key.WithKeys("down", "j"),
-			key.WithHelp("j/down", "down"),
+			key.WithHelp("↓ or j", "down"),
 		),
 		PageUp: key.NewBinding(
 			key.WithKeys("pgup", "ctrl+u"),
@@ -114,22 +110,6 @@ func DefaultKeyMap() KeyMap {
 			key.WithKeys("p"),
 			key.WithHelp("p", "pause/resume"),
 		),
-		NetworkDrill: key.NewBinding(
-			key.WithKeys("enter"),
-			key.WithHelp("enter", "network: list a cluster's domains"),
-		),
-		CampaignDrill: key.NewBinding(
-			key.WithKeys("enter"),
-			key.WithHelp("enter", "campaigns: list a campaign's hits"),
-		),
-		LinkMove: key.NewBinding(
-			key.WithKeys("n", "N"),
-			key.WithHelp("n/N", "detail: next/previous link"),
-		),
-		LinkPivot: key.NewBinding(
-			key.WithKeys("enter"),
-			key.WithHelp("enter", "detail: list a link's hits"),
-		),
 	}
 }
 
@@ -143,6 +123,5 @@ func (k KeyMap) FullHelp() [][]key.Binding {
 		{k.Tab, k.Search, k.Sort, k.Filter},
 		{k.Enter, k.Escape, k.Clear, k.Quit},
 		{k.Bookmark, k.Delete, k.SelectToggle, k.SelectAll, k.DeselectAll, k.ConfirmDelete},
-		{k.NetworkDrill, k.CampaignDrill, k.LinkMove, k.LinkPivot},
 	}
 }

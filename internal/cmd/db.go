@@ -111,7 +111,7 @@ func openDB() (*storage.DB, error) {
 
 func openStore(cfg *config.Config) (*storage.DB, error) {
 	if _, statErr := os.Stat(cfg.DBPath); os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("database not found at %s — run 'ctsnare watch' first to start collecting hits", cfg.DBPath)
+		return nil, fmt.Errorf("database not found at %s: run 'ctsnare watch' first to start collecting hits", cfg.DBPath)
 	}
 
 	store, err := storage.NewDB(cfg.DBPath)
