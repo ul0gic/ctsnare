@@ -1,4 +1,4 @@
-// Does:  Defines the signal keys and category values a scored hit carries.
+// Does:  Defines the signal keys a scored hit carries and the category values scoring sets itself.
 // Holds: Each value is stored with hits and matched by saved queries, so an existing value is never renamed.
 
 package scoring
@@ -24,10 +24,8 @@ const (
 	SignalMultiKeyword    = "multi-keyword"
 )
 
+// Why: A keyword hit's category is its scam-type profile's name, which the profile package owns.
 const (
-	CategoryCrypto      = "crypto"
-	CategoryPhishing    = "phishing"
-	CategoryAI          = "ai"
 	CategoryHostedAbuse = "hosted-abuse"
 	CategoryTracker     = "tracker"
 )

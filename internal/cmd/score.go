@@ -32,7 +32,7 @@ count) do not fire here. Nothing is stored and no request is made.
 
 Examples:
   ctsnare score paypal-login-secure.xyz
-  ctsnare score --profile crypto metamask-wallet.top binance-support.icu
+  ctsnare score --profile drainer metamask-claim.xyz binance-airdrop.icu
   ctsnare score --format json paypal-login-secure.xyz | jq '.signals'`,
 	Args:         cobra.MinimumNArgs(1),
 	SilenceUsage: true,
@@ -40,7 +40,7 @@ Examples:
 }
 
 func init() {
-	scoreCmd.Flags().StringVar(&scoreProfile, "profile", "all", `keyword profile to score with (built-ins: "crypto", "phishing", "ai", "all")`)
+	scoreCmd.Flags().StringVar(&scoreProfile, "profile", "all", "keyword profile to score with (built-ins: "+builtinProfileList()+")")
 	scoreCmd.Flags().StringVar(&scoreFormat, "format", "table", "output format: table or json (JSONL)")
 
 	rootCmd.AddCommand(scoreCmd)

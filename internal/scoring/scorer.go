@@ -69,7 +69,7 @@ func (e *Engine) score(domainName string, profile *domain.Profile, cert domain.C
 		return domain.ScoredDomain{Domain: domainName}
 	}
 
-	acc := e.scoreCore(domainName, profile, cert, points)
+	acc := e.scoreCore(domainName, domainName, profile, cert, points)
 	return acc.result(domainName)
 }
 
@@ -152,10 +152,15 @@ func (a *accumulator) result(domainName string) domain.ScoredDomain {
 	}
 }
 
-func (e *Engine) scoreCore(domainName string, profile *domain.Profile, cert domain.CertMeta, points *[]domain.SignalPoint) *accumulator {
+// Does:  Scores domainName; owner is the full name whose own brand does not count, "" for a hosted tenant.
+func (e *Engine) scoreCore(domainName, owner string, profile *domain.Profile, cert domain.CertMeta, points *[]domain.SignalPoint) *accumulator {
 	acc := e.newAccumulator()
 	acc.points = points
-	e.scoreKeywordTiers(acc, domainName, profile)
+	e.scoreKeywordTiers(acc, domainName, owner, profile)
+	// Why: Shape, TLD and certificate signals fit most ordinary CT names, so a name with no keyword-family match scores 0.
+	if len(acc.matched) == 0 {
+		return e.newAccumulator()
+	}
 	e.scoreStructural(acc, domainName, profile)
 
 	brandHit := contains(acc.signals, SignalBrandKeyword) ||
@@ -167,8 +172,11 @@ func (e *Engine) scoreCore(domainName string, profile *domain.Profile, cert doma
 	return acc
 }
 
-func (e *Engine) scoreKeywordTiers(acc *accumulator, domainName string, profile *domain.Profile) {
+func (e *Engine) scoreKeywordTiers(acc *accumulator, domainName, owner string, profile *domain.Profile) {
 	for _, kw := range matchKeywords(domainName, profile.BrandKeywords, brandKeywordPoints) {
+		if owner != "" && isOwnBrand(owner, kw) {
+			continue
+		}
 		acc.addKeyword(kw, brandKeywordPoints, SignalBrandKeyword)
 	}
 	for _, kw := range matchKeywords(domainName, profile.Keywords, genericKeywordPoints) {
@@ -183,6 +191,14 @@ func (e *Engine) scoreKeywordTiers(acc *accumulator, domainName string, profile 
 	for _, kw := range scoreTyposquat(domainName, profile.BrandKeywords) {
 		acc.addKeyword(kw, typosquatPoints, SignalTyposquat)
 	}
+}
+
+// Does:  Reports whether brand is the registrable label or the TLD of name, as on docusign.net or dev.microsoft.
+func isOwnBrand(name, brand string) bool {
+	base := domainutil.BaseDomain(name)
+	label, _, _ := strings.Cut(base, ".")
+	tld := base[strings.LastIndex(base, ".")+1:]
+	return strings.EqualFold(label, brand) || strings.EqualFold(tld, brand)
 }
 
 func (e *Engine) scoreStructural(acc *accumulator, domainName string, profile *domain.Profile) {

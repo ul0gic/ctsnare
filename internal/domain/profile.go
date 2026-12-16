@@ -1,7 +1,9 @@
-// Does:  Defines a keyword profile, built in or read from a TOML section of the config file.
+// Does:  Defines a keyword profile, built in or read from a TOML section of the config file, and the base it extends.
 // Holds: Every list is optional, so a custom profile written before a list existed still loads and scores.
 
 package domain
+
+import "strings"
 
 type Profile struct {
 	Name string `toml:"name"`
@@ -19,4 +21,20 @@ type Profile struct {
 	SkipSuffixes []string `toml:"skip_suffixes"`
 
 	Description string `toml:"description"`
+
+	// Does:  Names the built-in profile whose lists a custom profile adds to.
+	Extends string `toml:"extends"`
+}
+
+const legacyExtendsPrefix = "extends:"
+
+// Does:  Returns the built-in a custom profile adds to, from extends or the older description "extends:<name>"; "" when none.
+func (p Profile) Base() string {
+	if p.Extends != "" {
+		return p.Extends
+	}
+	if base, ok := strings.CutPrefix(p.Description, legacyExtendsPrefix); ok {
+		return base
+	}
+	return ""
 }

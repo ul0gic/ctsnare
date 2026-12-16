@@ -19,13 +19,14 @@ var profilesCmd = &cobra.Command{
 	Long: `List all available keyword profiles or inspect a specific profile's
 keywords, suspicious TLDs, and skip suffixes.
 
-Built-in profiles: crypto, phishing, ai, all.
-Custom profiles are loaded from the config file (--config).
+Built-in profiles, one per scam type: ` + builtinProfileList() + `.
+Custom profiles are loaded from the config file (--config); one with
+extends = "<built-in>" adds its words to that built-in.
 
 Examples:
   ctsnare profiles
-  ctsnare profiles show crypto
-  ctsnare profiles show ai
+  ctsnare profiles show delivery
+  ctsnare profiles show drainer
   ctsnare profiles show all`,
 	RunE: runProfilesList,
 }
@@ -37,11 +38,15 @@ var profilesShowCmd = &cobra.Command{
 and the effective skip suffix list (globals + user additions - user removals).
 
 Examples:
-  ctsnare profiles show crypto
-  ctsnare profiles show phishing
+  ctsnare profiles show account
+  ctsnare profiles show casino
   ctsnare profiles show all`,
 	Args: cobra.ExactArgs(1),
 	RunE: runProfilesShow,
+}
+
+func builtinProfileList() string {
+	return strings.Join(profile.BuiltinNames(), ", ")
 }
 
 func init() {

@@ -44,7 +44,7 @@ type Config struct {
 
 	DBPath string `toml:"db_path"`
 
-	// Does:  Holds user profiles; one whose Description is "extends:<name>" adds to that built-in profile.
+	// Does:  Holds user profiles; one with extends = "<built-in>" (or the older description "extends:<built-in>") adds to it.
 	CustomProfiles map[string]domain.Profile `toml:"custom_profiles"`
 
 	SkipOverrides SkipOverrides `toml:"skip_overrides"`

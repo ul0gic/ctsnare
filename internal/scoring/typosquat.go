@@ -1,9 +1,14 @@
-// Does:  Scores registered labels within a small edit distance of a brand keyword as typosquats.
+// Does:  Scores registered labels, or their hyphen-separated parts, within a small edit distance of a brand as typosquats.
 // Holds: A brand shorter than typoMinLenDist1 bytes, or present as a substring, is never reported as a typosquat.
 
 package scoring
 
-import "strings"
+import (
+	"slices"
+	"strings"
+
+	"github.com/ul0gic/ctsnare/internal/profile"
+)
 
 const typosquatPoints = 3
 
@@ -58,19 +63,33 @@ func allowedDistance(brandLen int) int {
 }
 
 func labelNearBrand(registered, brand string, maxDist int) bool {
-	bl := len(brand)
 	for label := range strings.SplitSeq(registered, ".") {
-		if label == "" {
-			continue
-		}
-		if abs(len(label)-bl) > maxDist {
-			continue
-		}
-		if damerauLevenshtein(label, brand, maxDist) <= maxDist {
+		if nearBrand(label, brand, maxDist) {
 			return true
+		}
+		// Why: An ACE label's hyphens are encoding, not word breaks, and the homoglyph check already scores it.
+		if strings.HasPrefix(label, acePrefix) {
+			continue
+		}
+		for part := range strings.SplitSeq(label, "-") {
+			// Why: Two edits reach ordinary words inside hyphenated names ("macbook" to "facebook"), so a part gets one.
+			if part != label && nearBrand(part, brand, min(maxDist, 1)) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func nearBrand(s, brand string, maxDist int) bool {
+	if s == "" || abs(len(s)-len(brand)) > maxDist {
+		return false
+	}
+	// Why: A piece of a brand, such as "cloud" in "icloud", is far more often an ordinary word than a typo.
+	if strings.Contains(brand, s) || slices.Contains(profile.NotTyposquats, s) {
+		return false
+	}
+	return damerauLevenshtein(s, brand, maxDist) <= maxDist
 }
 
 // Does:  Returns the optimal-string-alignment distance, cut short at maxDist+1 once a whole row exceeds maxDist.

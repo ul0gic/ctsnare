@@ -8,16 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ul0gic/ctsnare/internal/domain"
 	"github.com/ul0gic/ctsnare/internal/link"
 	"github.com/ul0gic/ctsnare/internal/pagestore"
+	"github.com/ul0gic/ctsnare/internal/profile"
 )
 
 const (
@@ -31,6 +34,7 @@ const (
 func (c *Config) Validate() error {
 	checks := []func() error{
 		c.validateCTLogs,
+		c.validateCustomProfiles,
 		c.Logs.validate,
 		c.Enrichment.validate,
 		c.Campaigns.validate,
@@ -58,6 +62,18 @@ func (c *Config) validateCTLogs() error {
 		case "", domain.LogKindRFC6962, domain.LogKindStatic:
 		default:
 			return invalid(fmt.Sprintf("ct_logs[%d].type", i+1), `must be "rfc6962" or "static"`)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateCustomProfiles() error {
+	builtins := profile.BuiltinNames()
+	for _, name := range slices.Sorted(maps.Keys(c.CustomProfiles)) {
+		base := c.CustomProfiles[name].Base()
+		if base != "" && !slices.Contains(builtins, base) {
+			return invalid("custom_profiles."+name+".extends",
+				fmt.Sprintf("%q is not a built-in profile; built-ins: %s", base, strings.Join(builtins, ", ")))
 		}
 	}
 	return nil

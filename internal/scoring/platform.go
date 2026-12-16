@@ -31,7 +31,8 @@ func (e *Engine) scorePlatformTenant(domainName, lower, platform string, profile
 		return domain.ScoredDomain{Domain: domainName}
 	}
 
-	acc := e.scoreCore(tenant, profile, cert, points)
+	// Why: The suffix list makes a tenant its own registrable domain, so paypal.pages.dev would pass as PayPal's own.
+	acc := e.scoreCore(tenant, "", profile, cert, points)
 
 	brandSignal := contains(acc.signals, SignalBrandKeyword) ||
 		contains(acc.signals, SignalTyposquat) ||

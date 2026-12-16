@@ -19,14 +19,14 @@ func NewManager(customProfiles map[string]domain.Profile) *Manager {
 		profiles: make(map[string]domain.Profile),
 	}
 
-	m.profiles["crypto"] = CryptoProfile
-	m.profiles["phishing"] = PhishingProfile
-	m.profiles["ai"] = AIProfile
-	m.profiles["all"] = AllProfile
+	builtins := make(map[string]domain.Profile)
+	for _, p := range builtinProfiles() {
+		builtins[p.Name] = p
+		m.profiles[p.Name] = p
+	}
 
 	for name, custom := range customProfiles {
-		resolved := resolveProfile(name, custom, m.profiles)
-		m.profiles[name] = resolved
+		m.profiles[name] = resolveProfile(name, custom, builtins)
 	}
 
 	return m
@@ -49,20 +49,22 @@ func (m *Manager) ListProfiles() []string {
 	return names
 }
 
-// Why: The base name rides in Description as "extends:<base>" so domain.Profile needs no new field.
 func resolveProfile(name string, custom domain.Profile, builtins map[string]domain.Profile) domain.Profile {
-	const prefix = "extends:"
-	if len(custom.Description) > len(prefix) && custom.Description[:len(prefix)] == prefix {
-		baseName := custom.Description[len(prefix):]
-		if base, ok := builtins[baseName]; ok {
-			return domain.Profile{
-				Name:           name,
-				BrandKeywords:  mergeUnique(base.BrandKeywords, custom.BrandKeywords),
-				Keywords:       mergeUnique(base.Keywords, custom.Keywords),
-				SuspiciousTLDs: mergeUnique(base.SuspiciousTLDs, custom.SuspiciousTLDs),
-				SkipSuffixes:   mergeUnique(base.SkipSuffixes, custom.SkipSuffixes),
-				Description:    "Custom profile extending " + baseName,
-			}
+	baseName := custom.Base()
+	if base, ok := builtins[baseName]; ok {
+		description := custom.Description
+		// Why: A profile written in the older form holds "extends:<base>" in its description, which is no description.
+		if custom.Extends == "" || description == "" {
+			description = "Custom profile extending " + baseName
+		}
+		return domain.Profile{
+			Name:           name,
+			BrandKeywords:  mergeUnique(base.BrandKeywords, custom.BrandKeywords),
+			Keywords:       mergeUnique(base.Keywords, custom.Keywords),
+			SuspiciousTLDs: mergeUnique(base.SuspiciousTLDs, custom.SuspiciousTLDs),
+			SkipSuffixes:   mergeUnique(base.SkipSuffixes, custom.SkipSuffixes),
+			Description:    description,
+			Extends:        baseName,
 		}
 	}
 

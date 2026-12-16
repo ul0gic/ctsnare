@@ -5,7 +5,7 @@ package config
 
 // Why: Abuse moves between TLDs over time, so the tiers are set in the config file rather than only in code.
 type TLDTiers struct {
-	// Does:  Holds TLDs scored high enough that a match alone reaches MED.
+	// Does:  Holds TLDs that lift a name which already matched a keyword to MED; alone they score nothing.
 	Burner []string `toml:"burner"`
 
 	// Does:  Holds TLDs worth one point, which matter only beside other signals.

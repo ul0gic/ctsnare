@@ -5,13 +5,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/ul0gic/ctsnare?include_prereleases)](https://github.com/ul0gic/ctsnare/releases)
 
-ctsnare watches Certificate Transparency logs for phishing and scam sites while they are being set up. It reads each newly logged certificate, scores every name on it, and stores the names that look like brand impersonation, typosquats or throwaway scam domains in a local SQLite database. It then groups names issued together into campaigns, links sites that share a key, a page or a host, checks which ones answer, and shows all of it in a terminal UI.
+ctsnare watches Certificate Transparency logs for phishing and scam sites while they are being set up. It reads each newly logged certificate, scores every name on it, and stores the names that match a scam type's keywords, impersonate a brand or misspell one in a local SQLite database. It then groups names issued together into campaigns, links sites that share a key, a page or a host, checks which ones answer, and shows all of it in a terminal UI.
 
 It is one binary that reads the logs directly: no relay service, no account, no API key.
 
 | | |
 |---|---|
-| [![Feed: certificate names scored as they are issued](docs/screenshots/feed.png)](docs/screenshots/feed.png) | [![Explorer: stored hits sorted by score](docs/screenshots/explorer.png)](docs/screenshots/explorer.png) |
+| [![Feed: certificate names scored as they are issued](docs/screenshots/feed.png)](docs/screenshots/feed.png) | [![Explorer: stored hits filtered by scam type](docs/screenshots/explorer.png)](docs/screenshots/explorer.png) |
 | **Feed**: every name that scored, as it is issued | **Explorer**: the stored hits |
 | [![Network: stored sites grouped by shared address](docs/screenshots/network.png)](docs/screenshots/network.png) | [![Campaigns: bursts of similar names, with state and timeline](docs/screenshots/campaigns.png)](docs/screenshots/campaigns.png) |
 | **Network**: sites that share an address | **Campaigns**: bursts of similar names from one issuer |
@@ -20,24 +20,64 @@ A hit is a lead for a person to check, not a verdict. ctsnare does not verify th
 
 ## Contents
 
+- [What it is for](#what-it-is-for)
 - [Quick start](#quick-start)
+- [Watch your own brand](#watch-your-own-brand)
 - [The terminal UI](#the-terminal-ui)
 - [What a default run reads](#what-a-default-run-reads)
 - [Commands](#commands): [watch](#watching), [query](#querying), [campaigns](#campaigns), [score and rescore](#explaining-and-rescoring), [report](#reports), [alerts](#alerts), [probing](#probing-and-fingerprints), [links](#links-between-hits), [patterns](#naming-patterns), [pages, kits and cloaking](#saved-pages-kits-and-cloaking), [networks](#hosting-networks-and-neighbourhoods), [intel export](#exporting-intel)
 - [Scoring](#scoring)
-- [Configuration](#configuration): [example file](#complete-example), [every key](#top-level-keys), [keyword profiles](#keyword-profiles-tld-tiers-and-the-skip-list)
+- [Configuration](#configuration): [example file](#example-file), [every key](#top-level-keys), [keyword profiles](#keyword-profiles-tld-tiers-and-the-skip-list)
 - [Development](#development)
 
-## What it does
+## What it is for
 
-- **Reads the logs itself.** The log set comes from Chrome's signed CT log list. Each log's position is stored, so a restart picks up what was logged while ctsnare was stopped.
-- **Scores every name.** Brand and generic keywords, plus punycode, homoglyph, typosquat, TLD, structure and certificate checks. `ctsnare score` explains any name's score signal by signal.
-- **Finds campaigns.** A burst of similar names from one issuer becomes one campaign with a state: staged, live or dark.
-- **Links sites.** Hits that share a certificate key, a favicon, a naming pattern, a form target, a Telegram bot or a hosting network are linked.
-- **Probes what it stores.** DNS and an HTTP request for each new hit, never to a private address. `--no-enrich` turns all probing off.
-- **Reads the pages, if you ask.** Opt-in page saving, phishing-kit rules matched against saved pages, and a check for pages that answer a browser differently.
-- **Sends alerts.** New HIGH hits and new campaigns go to webhooks or local commands. Nothing is sent until you configure a sink.
-- **Gets the data out.** `query` filters for scripts (table, JSON Lines, CSV), a Markdown or JSON report, and STIX 2.1 and MISP export.
+**Catch phishing infrastructure before the first message goes out.** A certificate is logged when it is issued, which can be before its site serves a page. Run `watch` on a server, send new HIGH hits and campaigns to an [alert sink](#alerts), and read the newest hits. A `staged` campaign is a burst of names none of which has answered yet.
+
+```bash
+ctsnare watch --headless
+ctsnare query --severity HIGH --since 1h
+```
+
+**Hunt one scam type.** Each built-in profile holds the keywords and brands of one kind of scheme:
+
+| Profile | Scheme |
+|---|---|
+| `account` | Credential phishing: fake sign-in and account-verification pages |
+| `delivery` | Parcel and toll text scams |
+| `drainer` | Wallet drainers and fake airdrops |
+| `investment` | Fake trading platforms and fund recovery |
+| `government` | Tax refund and fine lures |
+| `casino` | Gambling scams, including Russian-language casino mirrors |
+| `ai` | Fake AI apps and free-credit scams |
+| `all` | All of the above; the default |
+
+```bash
+ctsnare profiles show delivery                           # its keywords and TLDs
+ctsnare watch --profile delivery --db ~/hunt/delivery.db
+```
+
+**Track one operation.** A [campaign](#campaigns) groups names issued together; [links](#links-between-hits) join hits that share a certificate key, a favicon, a form target, a Telegram bot or a wallet.
+
+```bash
+ctsnare campaigns show 12
+ctsnare links login-example.top
+```
+
+**Map the hosting.** With the address-to-network table installed, each probed hit carries its network, and a name on a network full of HIGH hits [scores higher](#hosting-networks-and-neighbourhoods). The TUI's Network view lists addresses that several stored sites share.
+
+```bash
+ctsnare net update
+ctsnare query --fact asn:AS13335 --since 7d
+```
+
+**Collect kits and feed other tools.** Save each live hit's page, match [kit rules](#saved-pages-kits-and-cloaking) against it, draft a rule from a campaign's pages, and export the hits as STIX 2.1 or MISP.
+
+```bash
+ctsnare watch --pages --cloak-check
+ctsnare kit draft --campaign 12
+ctsnare intel --format misp --severity HIGH --output high.json
+```
 
 ## Quick start
 
@@ -49,7 +89,7 @@ ctsnare watch
 
 Before the first run, know what it contacts. By default `watch` reads the logs of two operators, Let's Encrypt and Google (see [What a default run reads](#what-a-default-run-reads)), and probes every new stored hit from your own address: a DNS lookup and an HTTP `HEAD` request that names ctsnare in its User-Agent. Add `--no-enrich` and no request goes to any name a certificate carries.
 
-`watch` opens the TUI, scores names against the `all` profile (crypto, phishing and AI-vendor keywords), and stores hits scoring 4 or more in `~/.local/share/ctsnare/ctsnare.db`. The first run on a database starts at the current end of each log, so hits appear as new certificates are logged; later runs resume where the last one stopped. Press `Tab` to move between the views, `?` for help and `q` to quit.
+`watch` opens the TUI, scores names against the `all` profile (every scam type [above](#what-it-is-for)), and stores hits scoring 4 or more in `~/.local/share/ctsnare/ctsnare.db`. The first run on a database starts at the current end of each log, so hits appear as new certificates are logged; later runs resume where the last one stopped. Press `Tab` to move between the views, `?` for help and `q` to quit.
 
 ```bash
 # Headless (server, tmux, systemd): polls and stores until SIGINT or SIGTERM
@@ -61,14 +101,37 @@ ctsnare watch --headless --no-enrich
 # Start 5,000 entries back in each log instead of at the stored position
 ctsnare watch --backtrack 5000
 
-# Track a brand: store every certificate for the apex and all its subdomains
-ctsnare watch --domain openai.com --session openai
-
 # Query what you have collected
 ctsnare query --severity HIGH --since 24h --format json | jq -r '.Domain'
 ```
 
 Pre-built binaries for Linux, macOS and Windows are on the [Releases](https://github.com/ul0gic/ctsnare/releases) page. To build from source you need the Go version named in `go.mod` (1.27.5): `go build -o ctsnare ./cmd/ctsnare`.
+
+## Watch your own brand
+
+The built-in profiles carry no bank brands and know nothing of yours: brand monitoring is your own configuration. To watch for lookalikes of your brand, add a custom profile to the [config file](#configuration) that extends the built-in profile closest to how your brand is abused:
+
+```toml
+[custom_profiles.acme]
+extends        = "account"
+brand_keywords = ["acmebank", "acmepay"]    # +3 each; typosquats and homoglyphs of these score too
+keywords       = ["acme-login", "acme-id"]   # +1 each
+```
+
+```bash
+ctsnare score --profile acme acmebank-login.top   # check what it scores, offline
+ctsnare watch --profile acme --db ~/hunt/acme.db
+```
+
+The profile keeps every term of `account` and adds yours. `extends` must name a built-in profile; any other name stops the command at startup with an error that lists the built-ins. A brand of 4 characters or fewer matches only on label boundaries.
+
+To store every certificate logged for a domain you own and all its subdomains, whatever it scores, add `--domain`:
+
+```bash
+ctsnare watch --domain acme.com --domain acmepay.com --session acme
+```
+
+Matching is exact: `--domain acme.com` matches `acme.com` and `api.acme.com` but not `notacme.com` or `acme.com.evil.com`. These hits get category `tracker`; `--session` tags them for `query --session` later.
 
 ## The terminal UI
 
@@ -87,7 +150,7 @@ The panel title is a breadcrumb of how you got there, such as `Campaigns › cam
 
 **Feed** shows every certificate name that scored, as it is issued. `p` pauses it.
 
-**Explorer** lists the stored hits. `[L]` marks a site that answered a probe, and `~word` a name that looks like the word without spelling it. `s` sorts, `f` filters, `/` searches, `b` bookmarks, `Space` selects, `d` deletes a hit, `D` deletes the selection, `C` clears the database and `r` reloads. With a filter on and nothing to go back to, `Esc` clears it.
+**Explorer** lists the stored hits. `[L]` marks a site that answered a probe, and `~word` a name that looks like the word without spelling it. `s` sorts, `f` filters, `/` searches, `b` bookmarks, `Space` selects, `d` deletes a hit, `D` deletes the selection, `C` clears the database and `r` reloads. With a filter on and nothing to go back to, `Esc` clears it. A type bar above the table lists every scam type with its hit count under the other filters; `1` to `9` pick an entry (`1` is all), and `↑` on the top row moves into the bar, where `←` / `→` (or `h` / `l`) step through the types and `↓` or `Enter` returns to the table. The line under the bar lists the active filters, and the `Type` column shows each hit's scam type.
 
 **Detail** opens from any hit: its certificate, the signals behind its score, what a probe found, its campaign, and the other stored sites it is linked to. A link is listed only when another site shares the value; `Enter` on one lists those sites.
 
@@ -172,7 +235,7 @@ Global flags: `--config <file>`, `--db <file>`, `--verbose` (debug log as JSON o
 ### Watching
 
 ```bash
-ctsnare watch --profile crypto --session morning-run
+ctsnare watch --profile drainer --session morning-run
 ctsnare watch --headless --poll-interval 10s
 ctsnare watch --headless --contact abuse-desk@example.org
 ctsnare watch --fingerprint --reprobe
@@ -180,12 +243,12 @@ ctsnare watch --fingerprint --reprobe
 
 | Flag | Effect |
 |---|---|
-| `--profile <name>` | Keyword profile: `all` (default), `crypto`, `phishing`, `ai`, or a custom one |
+| `--profile <name>` | Keyword profile: `all` (default), one [scam type](#what-it-is-for), or [your own](#watch-your-own-brand) |
 | `--headless` | No TUI: poll and store only |
 | `--session <tag>` | Tag this run's hits for `query --session` and `db clear --session` |
 | `--min-score <n>` | Store hits scoring at least n (default 4) |
 | `--backtrack <n>` | Start each log n entries before its end instead of the stored position |
-| `--domain <apex>` | Tracker mode, below (repeatable) |
+| `--domain <apex>` | Store every certificate for this apex and its subdomains (repeatable); see [Watch your own brand](#watch-your-own-brand) |
 | `--poll-interval <d>` | Wait between polls of a log that is caught up (default 5s) |
 | `--batch-size <n>` | Entries per request to an RFC 6962 log (default 256); static logs are read a tile of 256 at a time |
 | `--contact <text>` | Added to the User-Agent of log reads; see [Configuration](#before-you-edit-the-file) |
@@ -196,16 +259,6 @@ ctsnare watch --fingerprint --reprobe
 | `--cloak-check` | Read each live hit's page as a browser too and compare it with the tool's read |
 
 At startup `watch` prints one `warning:` line on stderr for each thing you should know before it runs: a log list it could not refresh, probes that go through a proxy, probes allowed to private addresses, a config file others can read. With alert sinks configured, it prints `alerts: sent N, failed N, dropped N` at exit.
-
-### Domain-tracker mode
-
-Pass one or more `--domain` flags to store every newly logged certificate name for an apex and all its subdomains, whatever its score or profile:
-
-```bash
-ctsnare watch --domain openai.com --domain anthropic.com --session brands
-```
-
-Matching is exact: `--domain openai.com` matches `openai.com` and `api.openai.com` but not `notopenai.com` or `openai.com.evil.com`. Use keyword profiles for lookalikes and `--domain` for names you own or watch precisely. Tracked hits get category `tracker`; pair them with `--session` to filter later.
 
 ### Querying
 
@@ -271,14 +324,14 @@ ctsnare query --campaign 1 --format json        # every member hit in full
 
 ```console
 $ ctsnare score paypal-login-secure.xyz login-paypal.com
-paypal-login-secure.xyz: score 7, MED, category phishing
+paypal-login-secure.xyz: score 7, MED, category account
   3  brand-keyword    paypal
   1  generic-keyword  login
   1  suspicious-tld
   1  hyphens
   1  entropy
 
-login-paypal.com: score 4, LOW, category phishing
+login-paypal.com: score 4, LOW, category account
   3  brand-keyword    paypal
   1  generic-keyword  login
 ```
@@ -417,12 +470,12 @@ Every name in a certificate is scored on its own; the total maps to a severity. 
 | Heuristic | Signal | Points | Condition |
 |-----------|--------|--------|-----------|
 | Brand keyword | `brand-keyword` | +3 per keyword | High-precision brand term (`paypal`, `metamask`, `openai`). Brands of 4 characters or fewer (`dhl`) match only on label boundaries |
-| Generic keyword | `generic-keyword` | +1 per keyword | Broad term (`login`, `swap`, `token`) |
+| Generic keyword | `generic-keyword` | +1 per keyword | Broad term (`login`, `parcel`, `airdrop`) |
 | Punycode / IDN | `punycode` | +2 | Any label is an `xn--` A-label |
 | Homoglyph keyword | `homoglyph` | +3 / +1 | A keyword matches only after decoding punycode and folding confusables (reported with a `*` prefix) |
 | Typosquat | `typosquat` | +3 | A label is 1 or 2 edits from a brand keyword without an exact match (reported with a `~` prefix) |
 | Burner TLD | `burner-tld` | +6 | TLD is in the burner tier |
-| Cheap TLD | `suspicious-tld` | +1 | TLD is in the cheap tier or in the profile's `suspicious_tlds` |
+| Cheap TLD | `suspicious-tld` | +1 | TLD is in the cheap tier or the profile's `suspicious_tlds` |
 | Numeric SLD | `numeric-sld` | +3 | Registered label is all digits (3 or more) and the TLD is burner or cheap |
 | Deceptive prefix | `deceptive-prefix` | +2 | Leading label or SLD starts with `com-` or `www-`, or the SLD ends in `-com`, corroborated by a keyword, a tiered TLD or a brand hit |
 | Domain length | `long-domain` | +1 | Registered domain is longer than 30 characters |
@@ -437,13 +490,13 @@ Every name in a certificate is scored on its own; the total maps to a severity. 
 | First seen (held) | `first-seen` | +2 | Off by default; the registrable domain is new to this instance's armed set. See [First seen](#first-seen) |
 | Bad neighbourhood (held) | `bad-neighborhood` | +2 | After a probe, at least 20, and at least half, of the registrable domains on the hit's network or nameserver score HIGH. See [Hosting networks](#hosting-networks-and-neighbourhoods) |
 
-Severity: **HIGH** 8 and up, **MED** 5 to 7, **LOW** 1 to 4. By default hits scoring 4 or more are stored, names scoring 1 to 3 appear in the live feed only, and 0 is discarded; change it with `--min-score` or `min_score`. One exact brand (+3) is LOW on its own and needs a second keyword, a tiered TLD or corroborating structure to rise. A burner TLD alone (+6) is MED and stored. Each hit also gets a category (`crypto`, `phishing`, `ai`, `hosted-abuse`, `tracker`) from its strongest match, filterable with `query --category`.
+Severity: **HIGH** 8 and up, **MED** 5 to 7, **LOW** 1 to 4. By default hits scoring 4 or more are stored, names scoring 1 to 3 appear in the live feed only, and 0 is discarded; change it with `--min-score` or `min_score`. One exact brand (+3) is LOW on its own and needs a second keyword, a tiered TLD or corroborating structure to rise. A name that matched no keyword, brand, homoglyph or typosquat scores 0 whatever its TLD, shape or certificate, so it is neither stored nor shown in the feed; a `--domain` hit is still stored, with score 0. Each hit also gets a category from its strongest match, filterable with `query --category`: the name of the scam-type profile the keyword belongs to (`account`, `delivery`, `drainer`, `investment`, `government`, `casino`, `ai`; a word in two takes the first in that order), `hosted-abuse` or `tracker`. Hits stored by an earlier version keep `crypto` or `phishing`.
 
 Names a certificate carries that are not hostname syntax are not scored or stored.
 
 Held signals are added to a stored hit outside its certificate's score and stay with it: a later certificate for the name and `rescore` keep them. They count toward the score and severity, and show under `held` in `query --format json`.
 
-**Profiles.** Built-in: `crypto` (exchanges, wallets, casinos), `phishing` (brands, credential bait), `ai` (AI-vendor impersonation: `openai`, `anthropic`, `claude`, …) and `all` (all three combined). Each splits its terms into a brand tier (+3) and a generic tier (+1). `ctsnare profiles show <name>` prints one; define your own under [`[custom_profiles]`](#keyword-profiles-tld-tiers-and-the-skip-list).
+**Profiles.** One built-in profile per [scam type](#what-it-is-for), and `all`, their union. Each splits its terms into a brand tier (+3) and a generic tier (+1). `ctsnare profiles show <name>` prints one; [Watch your own brand](#watch-your-own-brand) defines your own.
 
 **Skip list.** A name equal to a skip entry or under it (`paypal.com` covers `www.paypal.com`, not `login-paypal.com`) is not scored. The built-in entries are cloud providers, CDNs and large platforms' own domains. Manage it with `ctsnare skip list|add|remove|reset`; the effective list is the built-ins plus your additions minus your removals. Free-hosting platforms (`pages.dev`, `netlify.app`, `vercel.app`, `github.io`, …) are a separate watch class: ctsnare scores only the tenant label, so `paypal-login.pages.dev` scores (+2 `hosted-abuse`) and benign tenants drop out. `skip list` marks them `[watch]`.
 
@@ -457,71 +510,14 @@ ctsnare runs with no configuration, and it does not create a config file: write 
 
 - **`contact` goes to every log operator and to nothing else.** It is appended to the User-Agent of every log read (`ctsnare/<version> (<contact>)`), because ctsnare cannot tell which operators want it. It never goes to the log list host, to a probed host or to a webhook. Default none; printable ASCII, at most 200 characters. Set it only when a log answers `backoff: HTTP 429 (set [logs] contact)`.
 - **A config file with alert sinks must not be writable by others, and a webhook must be `https`.** The file holds webhook URLs and secrets and names programs to run, so whoever can write it can run programs as you. On Linux and macOS a file that defines a sink and is writable by its group or other users is refused: `Error: loading config: <path>: writable by other users, alert sinks refused (chmod go-w)`. A file that defines a webhook and is readable by them prints `warning: <path> holds alert credentials and is readable by other users (chmod 600)`. Run `chmod 600` on it. A webhook URL must be `https`, or plain `http` only to `localhost` or a loopback address.
-- **Use one database per profile.** A run resumes each log where the last run on that database stopped, whatever profile, threshold or session that run used. Entries read under another profile are never scored again for this one. Keep separate positions with `--db`, for example `ctsnare watch --profile crypto --db ~/hunt/crypto.db`.
+- **Use one database per profile.** A run resumes each log where the last run on that database stopped, whatever profile, threshold or session that run used. Entries read under another profile are never scored again for this one. Keep separate positions with `--db`, for example `ctsnare watch --profile drainer --db ~/hunt/drainer.db`.
 - **`skip add`, `skip remove` and `skip reset` rewrite the config file.** The rewrite keeps every key but drops your comments.
 
-### Complete example
+### Example file
 
-Saved as `example.toml` with mode `600`, this file loads as written: `ctsnare --config example.toml profiles` lists the `brand` profile. Every value shown is the default except the sinks, the skip addition and the custom profile.
+Saved as `example.toml` with mode `600`, this file loads as written: `ctsnare --config example.toml profiles` lists the `acme` profile. It adds three alert sinks, a skip entry and a custom profile, and sets the TLD tiers to their built-in lists; every other key keeps the default the tables below give.
 
 ```toml
-batch_size    = 256     # entries per request to an RFC 6962 log
-poll_interval = "5s"    # wait between polls of a log that is caught up
-backtrack     = 0       # start each log N entries before its end instead of the stored position
-min_score     = 0       # 0 stores scores of 4 and up
-# db_path = "/home/analyst/hunt/ctsnare.db"   # default: ~/.local/share/ctsnare/ctsnare.db
-
-[logs]
-operators   = ["let's encrypt", "google"]    # ["all"] reads every listed log
-contact     = ""                             # sent to every log operator; see above
-catchup_max = 250000                         # entries per log a start may catch up
-# list_url  = "https://www.gstatic.com/ct/log_list/v3/log_list.json"
-
-[enrichment]
-disabled         = false   # true: no DNS query or connection for any hit
-fingerprint      = false   # page title and /favicon.ico hash of live hits
-reprobe          = false   # re-check dark campaign members
-reprobe_interval = "6h"
-reprobe_days     = 7
-allow_private    = false   # let probes reach private addresses
-pages            = false   # save each live hit's page
-pages_max_bytes  = 2147483648
-cloak_check      = false   # read live pages as a browser too
-nameservers      = false   # look up each hit's nameservers
-# cloak_user_agent = "Mozilla/5.0 (iPhone; ...)"   # default: an iPhone Safari User-Agent
-
-[campaigns]
-disabled      = false
-gap           = "2m"
-min_size      = 8
-announce_size = 20
-
-[links]
-quiet  = "12h"
-ignore = []                # kind:value facts that never raise link_return
-
-[patterns]
-disabled     = false
-settle       = "1h"
-retire_after = "720h"
-
-[firstseen]
-enabled    = false
-points     = 2
-arm_below  = 0.05
-arm_window = "24h"
-size_mb    = 256
-
-[kit]
-rules = ""                 # folder of IOK rule files, or one file
-
-[neighborhood]
-points = 2
-
-[alerts]
-min_severity = "HIGH"
-events       = ["hit_new", "campaign_new", "campaign_live", "link_return"]
-
 [[alerts.webhook]]
 name   = "soc"
 url    = "https://hooks.example.net/ctsnare"
@@ -545,11 +541,11 @@ removals  = []
 burner = [".su", ".ru", ".tk", ".ml", ".ga", ".cf", ".gq", ".cfd", ".sbs", ".icu", ".bond", ".xin", ".top", ".cc"]
 cheap  = [".xyz", ".click", ".buzz", ".monster", ".quest", ".rest", ".lol", ".win", ".bet", ".vip", ".shop", ".casino", ".cyou", ".boats", ".mom"]
 
-[custom_profiles.brand]
-name            = "brand"
-description     = "Brand protection monitoring for Acme Corp"
-brand_keywords  = ["acmecorp", "acmepay"]
-keywords        = ["acme", "acme-bank"]
+[custom_profiles.acme]
+extends         = "account"
+description     = "Lookalikes of Acme Bank"
+brand_keywords  = ["acmebank", "acmepay"]
+keywords        = ["acme-login", "acme-id"]
 suspicious_tlds = [".xyz", ".top", ".vip", ".click"]
 ```
 
@@ -675,7 +671,8 @@ Each sink needs a `name`, unique across all sinks; it is the only part of a sink
 | Key | What it holds |
 |---|---|
 | `name` | The profile's name |
-| `description` | Shown by `profiles`; `"extends:crypto"` (or any built-in) adds this profile's terms to that built-in |
+| `extends` | A built-in profile, `all` included, whose terms this one keeps and adds to. The older `description = "extends:<name>"` does the same. Any other name, a custom profile included, stops the command: `Error: loading config: custom_profiles.<name>.extends: "<base>" is not a built-in profile; built-ins: …` |
+| `description` | Shown by `profiles`; in the older form, `profiles` shows `Custom profile extending <base>` |
 | `brand_keywords` | Brand tier, +3 each |
 | `keywords` | Generic tier, +1 each |
 | `suspicious_tlds` | Cheap-tier TLDs added for this profile, +1 |

@@ -84,7 +84,7 @@ func init() {
 	queryCmd.Flags().BoolVar(&queryBookmarked, "bookmarked", false, "show only bookmarked hits")
 	queryCmd.Flags().BoolVar(&queryLiveOnly, "live-only", false, "show only domains that responded to HTTP liveness probe")
 	queryCmd.Flags().StringArrayVar(&querySignals, "signal", nil, "filter by heuristic signal key (repeatable, AND; e.g. burner-tld, typosquat, hosted-abuse)")
-	queryCmd.Flags().StringVar(&queryCategory, "category", "", "filter by category: crypto, phishing, ai, hosted-abuse, tracker")
+	queryCmd.Flags().StringVar(&queryCategory, "category", "", "filter by category: a built-in profile name other than all ("+builtinProfileList()+"), hosted-abuse or tracker; older hits may carry crypto or phishing")
 	queryCmd.Flags().StringVar(&queryIssuer, "issuer", "", "filter by issuer substring, case-insensitive (matches issuer org or CN)")
 	queryCmd.Flags().StringVar(&queryProvider, "provider", "", "filter by hosting provider substring, case-insensitive")
 	queryCmd.Flags().StringVar(&queryBrand, "brand", "", "filter by brand name in any match form: exact, ~typosquat, or *homoglyph")
