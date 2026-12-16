@@ -1,40 +1,47 @@
+// Does:  Lists stored hits in a sortable, filterable table under a scam-type bar, with selection, bookmarks and confirmed deletes.
+// Holds: A delete reaches the store only after its confirmation prompt is answered y.
+
 package tui
 
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/bubbles/table"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/table"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/ul0gic/ctsnare/internal/domain"
+	"github.com/ul0gic/ctsnare/internal/profile"
 )
 
-// ipColumnMinWidth is the width at which the IP column appears; below it the IP
-// is dropped so domain/keywords/issuer stay readable.
-const ipColumnMinWidth = 110
+// Why: The built-in profile list ends with the combined profile all, which the type bar's first entry stands for.
+const allTypesName = "all"
+
+// Does:  Holds one type bar entry: a category, empty for all, and its hit count under the filter's other fields.
+type typeEntry struct {
+	name  string
+	count int
+}
 
 var explorerColumns = []string{
 	"Severity", "Score", "Domain", "Keywords", "IP", "Issuer", "Session", "Timestamp",
 }
 
-// sortColumns maps a sort-cycle index to a DB sort field; IP sorts on the
-// resolved_ips JSON text, clustering shared addresses though it isn't numeric.
+// Why: resolved_ips sorts as JSON text, which clusters shared addresses but not in numeric order.
 var sortColumns = []string{
 	"severity", "score", "domain", "keywords", "resolved_ips", "issuer", "session", "created_at",
 }
 
-// deleteStatusMsg provides feedback after a delete operation.
 type deleteStatusMsg struct {
 	Success bool
 	Count   int
 	Err     error
 }
 
-// ExplorerModel displays a filterable, sortable table of stored hits.
 type ExplorerModel struct {
 	table         table.Model
 	hits          []domain.Hit
@@ -42,26 +49,35 @@ type ExplorerModel struct {
 	sortCol       int
 	sortDir       string
 	loading       bool
-	store         domain.Store
+	store         Store
 	keys          KeyMap
 	width         int
 	height        int
 	ready         bool
 	selected      map[int]bool
-	keepSelection bool   // preserve selection across the next reload (e.g. sort)
-	confirmAction string // empty, "delete-single", "delete-batch", "clear-all"
-	confirmDomain string // domain for single delete confirmation
-	// Suppresses deleted domains until the next reload so an in-flight poller
-	// re-insert can't resurrect a just-deleted row; every reload clears it.
+	keepSelection bool
+	confirmAction string
+	confirmDomain string
+	// Why: A poller re-insert in flight could bring back a just-deleted row before the next reload.
 	deletedSet map[string]bool
-	statusText string // brief status message shown in filter bar
-	showIP     bool   // include the resolved-IP column (set by width on resize)
+	statusText string
+	more       bool
+	// Does:  Names what a drill-down listed here, such as one campaign; empty when the list is the user's own filter.
+	place string
+	// Does:  Names the places behind this list, oldest first.
+	trail []string
+	// Does:  Holds the row to put the cursor on when the next load arrives; -1 when none is waiting.
+	restoreCursor int
+	// Does:  Names the built-in profiles in order, which lead the type bar after its all entry.
+	scamTypes []string
+	// Does:  Holds the last load's hit count per category, under every filter field but the category.
+	typeCounts []domain.NameCount
+	barFocus   bool
 }
 
-// NewExplorerModel creates a new DB explorer view. A nil store renders empty.
-func NewExplorerModel(store domain.Store) ExplorerModel {
+func NewExplorerModel(store Store) ExplorerModel {
 	t := table.New(
-		table.WithColumns(explorerTableColumns(false)),
+		table.WithColumns(fitColumns(explorerColumnSet, domainColumn, 0)),
 		table.WithFocused(true),
 		table.WithHeight(10),
 	)
@@ -79,14 +95,16 @@ func NewExplorerModel(store domain.Store) ExplorerModel {
 	t.SetStyles(s)
 
 	return ExplorerModel{
-		table:      t,
-		hits:       make([]domain.Hit, 0),
-		selected:   make(map[int]bool),
-		deletedSet: make(map[string]bool),
-		sortCol:    1,
-		sortDir:    "DESC",
-		store:      store,
-		keys:       DefaultKeyMap(),
+		table:         t,
+		hits:          make([]domain.Hit, 0),
+		selected:      make(map[int]bool),
+		deletedSet:    make(map[string]bool),
+		sortCol:       1,
+		sortDir:       "DESC",
+		store:         store,
+		restoreCursor: -1,
+		scamTypes:     profile.BuiltinNames(),
+		keys:          DefaultKeyMap(),
 		filter: domain.QueryFilter{
 			Limit:   50,
 			SortBy:  "score",
@@ -107,6 +125,10 @@ func (m ExplorerModel) Update(msg tea.Msg) (ExplorerModel, tea.Cmd) {
 		return m.resize(msg), nil
 
 	case HitsLoadedMsg:
+		// Why: Each step through the type bar starts a load, and a slower earlier one must not replace the list now chosen.
+		if msg.Category != m.filter.Category {
+			return m, nil
+		}
 		return m.handleHitsLoaded(msg), nil
 
 	case DeleteHitsMsg:
@@ -120,7 +142,7 @@ func (m ExplorerModel) Update(msg tea.Msg) (ExplorerModel, tea.Cmd) {
 	case BookmarkToggleMsg:
 		return m.applyBookmarkToggle(msg), nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
 
@@ -131,29 +153,23 @@ func (m ExplorerModel) Update(msg tea.Msg) (ExplorerModel, tea.Cmd) {
 func (m ExplorerModel) resize(msg tea.WindowSizeMsg) ExplorerModel {
 	m.width = msg.Width
 	m.height = msg.Height
-	// Layout: tabBar(3) + panel top border(1) + table header+border(2) + panel bottom border(1) + helpBar(1) = 8 lines chrome
-	tableHeight := m.height - 8
-	if tableHeight < 3 {
-		tableHeight = 3
-	}
 
-	// Reveal the IP column only at wider widths; rebuild columns and rows when
-	// the visibility flips so the header and every row carry the same cell count.
-	showIP := m.width >= ipColumnMinWidth
-	if showIP != m.showIP {
-		m.showIP = showIP
-		m.table.SetColumns(explorerTableColumns(showIP))
-		m.table.SetRows(m.hitsToRows())
-	}
+	m.table.SetColumns(fitColumns(explorerColumnSet, domainColumn, m.width-2))
+	// Why: Rows carry palette colours, and a palette change reaches every view as a resize.
+	m.table.SetRows(m.hitsToRows())
 
-	// Table width fits inside the panel borders (2 chars for left+right).
 	m.table.SetWidth(m.width - 2)
-	m.table.SetHeight(tableHeight)
 	m.ready = true
+	return m.fitTable()
+}
+
+// Does:  Gives the table every row the tab bar, panel, type bar, filter line, explaining line and help bar leave.
+func (m ExplorerModel) fitTable() ExplorerModel {
+	// Why: Tab bar (3), panel borders (2), the filter line (1), the explaining line (1), table header (2) and help bar (1) take 10 rows.
+	m.table.SetHeight(max(3, m.height-10-len(m.typeBarLines())))
 	return m
 }
 
-// applyDeleteStatus records the outcome of a delete operation in the status bar.
 func (m ExplorerModel) applyDeleteStatus(msg deleteStatusMsg) ExplorerModel {
 	if msg.Success {
 		m.statusText = fmt.Sprintf("Deleted %d hit(s)", msg.Count)
@@ -163,8 +179,6 @@ func (m ExplorerModel) applyDeleteStatus(msg deleteStatusMsg) ExplorerModel {
 	return m
 }
 
-// applyBookmarkToggle updates the local bookmark state for a domain and
-// refreshes the affected row.
 func (m ExplorerModel) applyBookmarkToggle(msg BookmarkToggleMsg) ExplorerModel {
 	for i := range m.hits {
 		if m.hits[i].Domain == msg.Domain {
@@ -176,9 +190,9 @@ func (m ExplorerModel) applyBookmarkToggle(msg BookmarkToggleMsg) ExplorerModel 
 	return m
 }
 
-// handleHitsLoaded applies a loaded hit set, dropping recently deleted domains
-// and remapping selection by domain identity when keepSelection is set.
 func (m ExplorerModel) handleHitsLoaded(msg HitsLoadedMsg) ExplorerModel {
+	m = m.applyTypeCounts(msg)
+
 	filtered := make([]domain.Hit, 0, len(msg.Hits))
 	for _, h := range msg.Hits {
 		if !m.deletedSet[h.Domain] {
@@ -205,24 +219,43 @@ func (m ExplorerModel) handleHitsLoaded(msg HitsLoadedMsg) ExplorerModel {
 		m.hits = filtered
 		m.selected = make(map[int]bool)
 	}
+	m.more = msg.More
 	m.loading = false
 	m.table.SetRows(m.hitsToRows())
+	return m.fitTable().placeCursor()
+}
+
+func (m ExplorerModel) applyTypeCounts(msg HitsLoadedMsg) ExplorerModel {
+	if msg.CountsErr != nil {
+		m.statusText = fmt.Sprintf("Type counts failed: %v", msg.CountsErr)
+		return m
+	}
+	m.typeCounts = msg.TypeCounts
 	return m
 }
 
-// handleKey routes a key press to the matching explorer action. The
-// confirmation overlay takes precedence over all other bindings.
-func (m ExplorerModel) handleKey(msg tea.KeyMsg) (ExplorerModel, tea.Cmd) {
+func (m ExplorerModel) placeCursor() ExplorerModel {
+	if m.restoreCursor >= 0 {
+		m.table.SetCursor(max(0, min(m.restoreCursor, len(m.hits)-1)))
+		m.restoreCursor = -1
+	}
+	return m
+}
+
+func (m ExplorerModel) handleKey(msg tea.KeyPressMsg) (ExplorerModel, tea.Cmd) {
 	if m.confirmAction != "" {
 		return m.handleConfirm(msg)
 	}
 
 	m.statusText = ""
 
-	// Route C through the keymap binding so the help overlay and handler share
-	// one source of truth for the most destructive action.
+	// Why: C goes through the keymap so the help overlay and this handler share its binding.
 	if key.Matches(msg, m.keys.Clear) {
 		return m.handleDeleteKey("C"), nil
+	}
+
+	if handled, model, cmd := m.handleTypeKey(msg); handled {
+		return model, cmd
 	}
 
 	if handled, model, cmd := m.handleActionKey(msg.String()); handled {
@@ -234,12 +267,12 @@ func (m ExplorerModel) handleKey(msg tea.KeyMsg) (ExplorerModel, tea.Cmd) {
 	return m, cmd
 }
 
-// handleActionKey dispatches the explorer's non-confirmation action keys. It
-// returns handled=false when the key should fall through to the table.
 func (m ExplorerModel) handleActionKey(key string) (handled bool, model ExplorerModel, cmd tea.Cmd) {
 	switch key {
 	case "s":
-		return true, m.cycleSort(), m.loadHitsCmd()
+		// Why: m still holds the previous sort, so the reload must come from the cycled model.
+		model = m.cycleSort()
+		return true, model, model.loadHitsCmd()
 
 	case "enter":
 		model, cmd = m.showDetailCmd()
@@ -249,21 +282,109 @@ func (m ExplorerModel) handleActionKey(key string) (handled bool, model Explorer
 		model, cmd = m.reload()
 		return true, model, cmd
 
-	case " ", "a", "A": // selection keys
+	case "space", "a", "A":
 		model, cmd = m.handleSelectionKey(key)
 		return true, model, cmd
 
-	case "d", "D": // destructive keys (open a confirmation)
+	case "d", "D":
 		return true, m.handleDeleteKey(key), nil
 
-	case "b": // bookmark toggle
+	case "b":
 		model, cmd = m.bookmarkCurrent()
 		return true, model, cmd
 	}
 	return false, m, nil
 }
 
-// showDetailCmd emits a ShowDetailMsg for the row under the cursor, if any.
+// Does:  Handles the number keys anywhere, ↑ from the table's top row into the type bar, and the bar's own keys while it has focus.
+func (m ExplorerModel) handleTypeKey(msg tea.KeyPressMsg) (handled bool, model ExplorerModel, cmd tea.Cmd) {
+	if i := slices.Index(m.keys.TypePick.Keys(), msg.String()); i >= 0 {
+		model, cmd = m.pickType(i)
+		return true, model, cmd
+	}
+	if !m.barFocus {
+		if key.Matches(msg, m.keys.Up) && m.table.Cursor() == 0 {
+			m.barFocus = true
+			return true, m, nil
+		}
+		return false, m, nil
+	}
+
+	entries := m.typeEntries()
+	switch {
+	case key.Matches(msg, m.keys.TypePrev):
+		model, cmd = m.pickType(wrapIndex(m.typeIndex(entries), -1, len(entries)))
+	case key.Matches(msg, m.keys.TypeNext):
+		model, cmd = m.pickType(wrapIndex(m.typeIndex(entries), 1, len(entries)))
+	case key.Matches(msg, m.keys.Down), key.Matches(msg, m.keys.Enter):
+		m.barFocus = false
+		model = m
+	case key.Matches(msg, m.keys.Up):
+		model = m
+	default:
+		return false, m, nil
+	}
+	return true, model, cmd
+}
+
+// Does:  Lists the type bar: all, the built-in scam types in profile order, then every other stored category by count.
+// Holds: The filter's category is always an entry, so the bar shows what the list is filtered by even at a count of zero.
+func (m ExplorerModel) typeEntries() []typeEntry {
+	byName := make(map[string]int, len(m.typeCounts))
+	total := 0
+	for _, c := range m.typeCounts {
+		byName[c.Name] += c.Count
+		total += c.Count
+	}
+
+	entries := []typeEntry{{count: total}}
+	seen := map[string]bool{"": true, allTypesName: true}
+	add := func(name string) {
+		if !seen[name] {
+			seen[name] = true
+			entries = append(entries, typeEntry{name: name, count: byName[name]})
+		}
+	}
+	for _, name := range m.scamTypes {
+		add(name)
+	}
+	for _, c := range m.typeCounts {
+		add(c.Name)
+	}
+	add(m.filter.Category)
+	return entries
+}
+
+func (m ExplorerModel) typeIndex(entries []typeEntry) int {
+	for i, t := range entries {
+		if t.name == m.filter.Category {
+			return i
+		}
+	}
+	return 0
+}
+
+// Does:  Lists the categories the filter overlay cycles through, in the type bar's order, empty first for all.
+func (m ExplorerModel) typeNames() []string {
+	entries := m.typeEntries()
+	names := make([]string, len(entries))
+	for i, t := range entries {
+		names[i] = t.name
+	}
+	return names
+}
+
+func (m ExplorerModel) pickType(i int) (ExplorerModel, tea.Cmd) {
+	entries := m.typeEntries()
+	if i >= len(entries) || entries[i].name == m.filter.Category {
+		return m, nil
+	}
+	f := m.filter
+	f.Category = entries[i].name
+	cmd := m.SetFilter(f)
+	return m, cmd
+}
+
 func (m ExplorerModel) showDetailCmd() (ExplorerModel, tea.Cmd) {
 	if row, ok := m.currentRow(); ok {
 		hit := m.hits[row]
@@ -272,8 +393,6 @@ func (m ExplorerModel) showDetailCmd() (ExplorerModel, tea.Cmd) {
 	return m, nil
 }
 
-// reload triggers an explicit reload, clearing the per-cycle deleted-domain
-// guard and any transient status text.
 func (m ExplorerModel) reload() (ExplorerModel, tea.Cmd) {
 	m.deletedSet = make(map[string]bool)
 	m.statusText = ""
@@ -281,7 +400,6 @@ func (m ExplorerModel) reload() (ExplorerModel, tea.Cmd) {
 	return m, m.loadHitsCmd()
 }
 
-// bookmarkCurrent toggles the bookmark on the row under the cursor, if any.
 func (m ExplorerModel) bookmarkCurrent() (ExplorerModel, tea.Cmd) {
 	if row, ok := m.currentRow(); ok {
 		return m, m.bookmarkToggleCmd(row)
@@ -289,11 +407,9 @@ func (m ExplorerModel) bookmarkCurrent() (ExplorerModel, tea.Cmd) {
 	return m, nil
 }
 
-// handleSelectionKey handles the row-selection bindings: toggle (space),
-// select-all (a), and deselect-all (A).
 func (m ExplorerModel) handleSelectionKey(key string) (ExplorerModel, tea.Cmd) {
 	switch key {
-	case " ":
+	case "space":
 		return m.toggleSelect()
 	case "a":
 		for i := range m.hits {
@@ -306,8 +422,6 @@ func (m ExplorerModel) handleSelectionKey(key string) (ExplorerModel, tea.Cmd) {
 	return m, nil
 }
 
-// handleDeleteKey arms a confirmation overlay for the destructive bindings:
-// delete-single (d), delete-batch (D), and clear-all (C).
 func (m ExplorerModel) handleDeleteKey(key string) ExplorerModel {
 	switch key {
 	case "d":
@@ -325,15 +439,11 @@ func (m ExplorerModel) handleDeleteKey(key string) ExplorerModel {
 	return m
 }
 
-// currentRow returns the index of the row under the cursor and whether it is
-// within bounds of the current hit set.
 func (m ExplorerModel) currentRow() (int, bool) {
 	row := m.table.Cursor()
 	return row, row >= 0 && row < len(m.hits)
 }
 
-// cycleSort advances to the next sort column, flips the sort direction, and
-// marks the model for a selection-preserving reload.
 func (m ExplorerModel) cycleSort() ExplorerModel {
 	m.sortCol = (m.sortCol + 1) % len(sortColumns)
 	m.filter.SortBy = sortColumns[m.sortCol]
@@ -349,8 +459,6 @@ func (m ExplorerModel) cycleSort() ExplorerModel {
 	return m
 }
 
-// toggleSelect flips the selection state of the row under the cursor and
-// advances the cursor down one row.
 func (m ExplorerModel) toggleSelect() (ExplorerModel, tea.Cmd) {
 	row, ok := m.currentRow()
 	if !ok {
@@ -363,12 +471,11 @@ func (m ExplorerModel) toggleSelect() (ExplorerModel, tea.Cmd) {
 	}
 	m.table.SetRows(m.hitsToRows())
 	var cmd tea.Cmd
-	m.table, cmd = m.table.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.table, cmd = m.table.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	return m, cmd
 }
 
-// handleConfirm processes key input during the confirmation overlay.
-func (m ExplorerModel) handleConfirm(msg tea.KeyMsg) (ExplorerModel, tea.Cmd) {
+func (m ExplorerModel) handleConfirm(msg tea.KeyPressMsg) (ExplorerModel, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y":
 		action := m.confirmAction
@@ -405,7 +512,11 @@ func (m ExplorerModel) View() string {
 		return "Initializing explorer..."
 	}
 
-	tabExtra := StyleHelpDesc.Render(fmt.Sprintf("%d hits", len(m.hits))) + " " + StyleHelpDesc.Render(formatClock())
+	tabCount := fmt.Sprintf("%d hits", len(m.hits))
+	if m.more {
+		tabCount = fmt.Sprintf("%d+ hits", len(m.hits))
+	}
+	tabExtra := StyleHelpDesc.Render(tabCount) + " " + StyleHelpDesc.Render(formatClock())
 	tabBar := renderTabBar(viewExplorer, m.width, tabExtra)
 
 	panelTitle := m.buildPanelTitle()
@@ -415,7 +526,13 @@ func (m ExplorerModel) View() string {
 		tableView = m.renderEmptyState()
 	}
 
-	contentPanel := renderTitledPanel(panelTitle, tableView, m.width)
+	explain := renderExplain("Stored hits. [L] = the site answered a probe. ~word = looks like the word. Enter opens a hit.", m.width)
+	body := make([]string, 0, 8)
+	for _, line := range m.typeBarLines() {
+		body = append(body, " "+line)
+	}
+	body = append(body, m.renderFilterLine(), explain, tableView)
+	contentPanel := renderTitledPanel(panelTitle, lipgloss.JoinVertical(lipgloss.Left, body...), m.width)
 
 	var bottomBar string
 	if m.confirmAction != "" {
@@ -432,24 +549,22 @@ func (m ExplorerModel) View() string {
 	)
 }
 
-// buildPanelTitle constructs the title string for the explorer panel border.
 func (m ExplorerModel) buildPanelTitle() string {
-	parts := m.filterParts()
-
-	var filterStr string
-	if len(parts) > 0 {
-		filterStr = strings.Join(parts, " | ")
-	} else {
-		filterStr = "no filters"
-	}
-	if m.loading {
-		filterStr = "loading..."
-	}
-
 	sortLabel := fmt.Sprintf("sort:%s %s", explorerColumns[m.sortCol], m.sortDir)
 	hitCount := fmt.Sprintf("%d hits", len(m.hits))
+	if m.more {
+		hitCount = fmt.Sprintf("first %d hits, more not shown", len(m.hits))
+	}
+	if m.loading {
+		hitCount = "loading..."
+	}
 
-	title := fmt.Sprintf("Filters: %s ── %s ── %s", filterStr, sortLabel, hitCount)
+	here := m.place
+	if here == "" {
+		here = "Hits"
+	}
+	where := renderTrail(m.trail, here, max(20, m.width-50))
+	title := fmt.Sprintf("%s ── %s ── %s", where, sortLabel, hitCount)
 
 	if len(m.selected) > 0 {
 		title += fmt.Sprintf(" ── %d selected", len(m.selected))
@@ -462,41 +577,119 @@ func (m ExplorerModel) buildPanelTitle() string {
 	return title
 }
 
-// filterParts renders the active filter fields as human-readable label segments.
+// Does:  Names every filter field the explorer can set, in short form, in the order the filter line shows them.
 func (m ExplorerModel) filterParts() []string {
+	f := m.filter
+	fields := []struct {
+		on   bool
+		text string
+	}{
+		{f.Category != "", "type " + f.Category},
+		{f.Keyword != "", "keyword " + f.Keyword},
+		{f.ScoreMin > 0, "score≥" + strconv.Itoa(f.ScoreMin)},
+		{f.Severity != "", f.Severity},
+		{f.Since > 0, formatTimeRange(f.Since)},
+		{f.TLD != "", "tld " + f.TLD},
+		{f.Session != "", "session " + f.Session},
+		{f.LiveOnly, "live only"},
+		{f.Bookmarked != nil && *f.Bookmarked, "bookmarked"},
+		{f.Bookmarked != nil && !*f.Bookmarked, "not bookmarked"},
+		{f.SharedIP != "", "ip " + f.SharedIP},
+		{f.BaseDomain != "", "base " + f.BaseDomain},
+		{f.CampaignID != 0, "campaign " + strconv.FormatInt(f.CampaignID, 10)},
+		{f.FactKind != "", "fact " + f.FactKind + ":" + truncate(f.FactValue, 19)},
+	}
 	var parts []string
-	if m.filter.Keyword != "" {
-		parts = append(parts, "keyword:"+m.filter.Keyword)
-	}
-	if m.filter.ScoreMin > 0 {
-		parts = append(parts, fmt.Sprintf("score>=%d", m.filter.ScoreMin))
-	}
-	if m.filter.Severity != "" {
-		parts = append(parts, "severity:"+m.filter.Severity)
-	}
-	if m.filter.TLD != "" {
-		parts = append(parts, "tld:"+m.filter.TLD)
-	}
-	if m.filter.Session != "" {
-		parts = append(parts, "session:"+m.filter.Session)
-	}
-	if m.filter.LiveOnly {
-		parts = append(parts, "live:yes")
-	}
-	if m.filter.Bookmarked != nil {
-		if *m.filter.Bookmarked {
-			parts = append(parts, "bookmarked:yes")
-		} else {
-			parts = append(parts, "bookmarked:no")
+	for _, field := range fields {
+		if field.on {
+			parts = append(parts, field.text)
 		}
-	}
-	if m.filter.BaseDomain != "" {
-		parts = append(parts, "base:"+m.filter.BaseDomain)
 	}
 	return parts
 }
 
-// SetFilter updates the active query filter and triggers a reload.
+// Does:  Names what the list holds: the drill-down's own name, the user's filters, or all hits.
+func (m ExplorerModel) placeLabel() string {
+	if m.place != "" {
+		return m.place
+	}
+	if parts := m.filterParts(); len(parts) > 0 {
+		return "Hits where " + strings.Join(parts, " · ")
+	}
+	return "All hits"
+}
+
+// Does:  Draws the line under the type bar that lists every active filter, with the keys that edit and clear it at the right.
+func (m ExplorerModel) renderFilterLine() string {
+	text := "no filters"
+	if parts := m.filterParts(); len(parts) > 0 {
+		text = strings.Join(parts, " · ")
+	}
+	hint := "f edit"
+	switch {
+	case len(m.trail) > 0:
+		hint += "   esc back"
+	case m.hasFilter():
+		hint += "   esc clear"
+	}
+	innerWidth := max(1, m.width-2)
+	left := " " + truncate(text, max(1, innerWidth-len(hint)-4))
+	gap := strings.Repeat(" ", max(1, innerWidth-lipgloss.Width(left)-lipgloss.Width(hint)-1))
+	return left + gap + StyleHelpDesc.Render(hint)
+}
+
+// Does:  Lays the type bar's entries out in lines that fit the panel, numbering the entries the pick keys reach.
+func (m ExplorerModel) typeBarLines() []string {
+	entries := m.typeEntries()
+	selected := m.typeIndex(entries)
+	// Why: Each line starts with a space inside the panel's two border columns.
+	width := max(1, m.width-3)
+	const gap = "  "
+
+	var lines []string
+	line := ""
+	for i, t := range entries {
+		cell := m.typeCell(i, t, i == selected)
+		if line != "" && lipgloss.Width(line)+len(gap)+lipgloss.Width(cell) > width {
+			lines = append(lines, line)
+			line = ""
+		}
+		if line != "" {
+			line += gap
+		}
+		line += cell
+	}
+	return append(lines, line)
+}
+
+func (m ExplorerModel) typeCell(i int, t typeEntry, selected bool) string {
+	name := t.name
+	if name == "" {
+		name = allTypesName
+	}
+	text := name + " " + strconv.Itoa(t.count)
+	if keys := m.keys.TypePick.Keys(); i < len(keys) {
+		text = keys[i] + " " + text
+	}
+	switch {
+	case selected && m.barFocus:
+		return StyleRowChosen.Render("◄" + text + "►")
+	case selected:
+		return StyleTabActive.Padding(0).Render("[" + text + "]")
+	default:
+		return " " + text + " "
+	}
+}
+
+func (m ExplorerModel) hasFilter() bool {
+	return len(m.filterParts()) > 0
+}
+
+// Does:  Drops every filter but the sort without loading, for a view that is about to be left.
+func (m *ExplorerModel) clearFilter() {
+	m.filter = domain.QueryFilter{Limit: 50, SortBy: m.filter.SortBy, SortDir: m.filter.SortDir}
+}
+
 func (m *ExplorerModel) SetFilter(f domain.QueryFilter) tea.Cmd {
 	f.SortBy = m.filter.SortBy
 	f.SortDir = m.filter.SortDir
@@ -506,6 +699,10 @@ func (m *ExplorerModel) SetFilter(f domain.QueryFilter) tea.Cmd {
 	m.filter = f
 	m.loading = true
 	m.deletedSet = make(map[string]bool)
+	// Why: A new list starts at its first row unless a return already named the row to restore.
+	if m.restoreCursor < 0 {
+		m.restoreCursor = 0
+	}
 	return m.loadHitsCmd()
 }
 
@@ -522,12 +719,10 @@ func (m ExplorerModel) renderConfirmPrompt() string {
 	return StyleConfirmOverlay.Width(m.width - 2).Render(" " + prompt)
 }
 
-// renderEmptyState shows a centered hint that distinguishes "no data yet" from
-// "no matches for the active filter", padded to the table height.
 func (m ExplorerModel) renderEmptyState() string {
 	var msg string
 	if len(m.filterParts()) > 0 {
-		msg = "No hits match the current filter. Press f to adjust, or ctrl+l in the filter to clear it."
+		msg = "Nothing here. Press Esc to go back or clear the filter, or f to change it."
 	} else {
 		msg = "No hits found. Start watching to populate (ctsnare watch)."
 	}
@@ -546,9 +741,27 @@ func (m ExplorerModel) renderHelpBar() string {
 	kv := func(k, v string) string {
 		return StyleHelpKey.Render(k) + StyleHelpDesc.Render(v)
 	}
-	// Lead with the everyday keys, then the destructive batch keys (notably C,
-	// which wipes the whole DB), then ? for the full key list.
-	help := kv("Tab", "=views") + sep +
+	if m.barFocus {
+		return " " + kv("←/→", "=type") + sep +
+			kv("↓/Enter", "=to the table") + sep +
+			kv("1-9", "=type") + sep +
+			kv("f", "=filter") + sep +
+			kv("Tab", "=views") + sep +
+			kv("?", "=help") + sep +
+			kv("q", "=quit")
+	}
+	esc := ""
+	switch {
+	case len(m.trail) > 0:
+		esc = kv("Esc", backHint(m.trail)) + sep
+	case m.hasFilter():
+		esc = kv("Esc", "=clear filter") + sep
+	}
+	help := esc + kv("1-9", "=type") + sep +
+		kv("↑ at top", "=type bar") + sep +
+		kv("Enter", "=open") + sep +
+		kv("↑/↓", "=move") + sep +
+		kv("Tab", "=views") + sep +
 		kv("s", "=sort") + sep +
 		kv("f", "=filter") + sep +
 		kv("/", "=search") + sep +
@@ -563,31 +776,25 @@ func (m ExplorerModel) renderHelpBar() string {
 	return " " + help
 }
 
-// explorerTableColumns returns the column set; the optional IP column slots
-// between Keywords and Issuer to match explorerColumns and hitToRow.
-func explorerTableColumns(showIP bool) []table.Column {
-	cols := []table.Column{
-		{Title: " ", Width: 4},
-		{Title: "Severity", Width: 8},
-		{Title: "Score", Width: 6},
-		{Title: "Domain", Width: 38},
-		{Title: "Keywords", Width: 23},
-	}
-	if showIP {
-		cols = append(cols, table.Column{Title: "IP", Width: 17})
-	}
-	cols = append(cols,
-		table.Column{Title: "Issuer", Width: 18},
-		table.Column{Title: "Session", Width: 12},
-		table.Column{Title: "Timestamp", Width: 19},
-	)
-	return cols
+// Why: The rows are built in this order by hitToRow, so a column is hidden by its width and never removed.
+var explorerColumnSet = []fitColumn{
+	{" ", 4, 0},
+	{"Severity", 8, 0},
+	{"Score", 6, 0},
+	{"Type", 12, 0},
+	{"Domain", 38, 0},
+	{"Keywords", 23, 0},
+	{"IP", 17, 2},
+	{"Issuer", 18, 3},
+	{"Session", 12, 4},
+	{"Timestamp", 19, 1},
 }
 
-// primaryIP returns the first resolved IP for a hit, or "—" when none is known.
+const domainColumn = 4
+
 func primaryIP(hit domain.Hit) string {
 	if len(hit.ResolvedIPs) == 0 {
-		return "—"
+		return "-"
 	}
 	return hit.ResolvedIPs[0]
 }
@@ -600,8 +807,6 @@ func (m ExplorerModel) hitsToRows() []table.Row {
 	return rows
 }
 
-// hitToRow formats a single hit into a styled table row. Index i is used to
-// reflect the row's selection state in the checkbox column.
 func (m ExplorerModel) hitToRow(i int, hit domain.Hit) table.Row {
 	checkbox := "[ ]"
 	if m.selected[i] {
@@ -609,7 +814,7 @@ func (m ExplorerModel) hitToRow(i int, hit domain.Hit) table.Row {
 	}
 
 	kw := truncate(strings.Join(hit.Keywords, ", "), 23)
-	dom := formatDomainCell(hit)
+	dom := formatDomainCell(hit, m.table.Columns()[domainColumn].Width)
 	issuer := truncate(hit.IssuerCN, 18)
 	ts := hit.CreatedAt.Format("2006-01-02 15:04:05")
 
@@ -622,15 +827,12 @@ func (m ExplorerModel) hitToRow(i int, hit domain.Hit) table.Row {
 		domText = StyleLiveDomain.Render(dom)
 	}
 
-	row := table.Row{checkbox, sevText, scoreText, domText, kw}
-	if m.showIP {
-		row = append(row, truncate(primaryIP(hit), 17))
+	return table.Row{
+		checkbox, sevText, scoreText, truncate(hit.Category, 12), domText, kw,
+		truncate(primaryIP(hit), 17), issuer, hit.Session, ts,
 	}
-	return append(row, issuer, hit.Session, ts)
 }
 
-// truncate shortens s to maxLen runes (ellipsis when cut), operating on runes
-// not bytes so multibyte IDN/homograph domains never split into invalid UTF-8.
 func truncate(s string, maxLen int) string {
 	if maxLen <= 0 {
 		return ""
@@ -645,16 +847,15 @@ func truncate(s string, maxLen int) string {
 	return string(r[:maxLen-3]) + "..."
 }
 
-// formatDomainCell renders a domain with bookmark/live indicators, truncating
-// the domain so the decorated string fits the column width.
-func formatDomainCell(hit domain.Hit) string {
+// Does:  Fits a hit's domain and its bookmark and live markers into the Domain column, cutting the name before a marker.
+func formatDomainCell(hit domain.Hit, width int) string {
 	dom := hit.Domain
-	maxDom := 34
+	maxDom := width
 	if hit.Bookmarked {
-		maxDom -= 2 // room for "* " prefix
+		maxDom -= 2
 	}
 	if hit.IsLive {
-		maxDom -= 4 // room for " [L]" suffix
+		maxDom -= 4
 	}
 	dom = truncate(dom, maxDom)
 	if hit.Bookmarked {
@@ -667,19 +868,33 @@ func formatDomainCell(hit domain.Hit) string {
 }
 
 func (m ExplorerModel) loadHitsCmd() tea.Cmd {
+	category := m.filter.Category
 	if m.store == nil {
 		return func() tea.Msg {
-			return HitsLoadedMsg{Hits: nil}
+			return HitsLoadedMsg{Hits: nil, Category: category}
 		}
 	}
+	countFilter := m.filter
 	filter := m.filter
+	limit := filter.Limit
+	// Why: One row past the limit tells a cut list from one that holds exactly the limit.
+	if limit > 0 {
+		filter.Limit = limit + 1
+	}
 	store := m.store
 	return func() tea.Msg {
-		hits, err := store.QueryHits(context.Background(), filter)
+		ctx := context.Background()
+		msg := HitsLoadedMsg{Category: category}
+		msg.TypeCounts, msg.CountsErr = store.CategoryCounts(ctx, countFilter)
+		hits, err := store.QueryHits(ctx, filter)
 		if err != nil {
-			return HitsLoadedMsg{Hits: nil}
+			return msg
 		}
-		return HitsLoadedMsg{Hits: hits}
+		msg.Hits = hits
+		if limit > 0 && len(hits) > limit {
+			msg.Hits, msg.More = hits[:limit], true
+		}
+		return msg
 	}
 }
 

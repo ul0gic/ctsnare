@@ -1,3 +1,6 @@
+// Does:  Routes each message to the view that owns it, keeps the trail of places drilled through, and draws the active view.
+// Holds: Every drill-down pushes the place it left, and Esc pops exactly one, restoring that place as it was.
+
 package tui
 
 import (
@@ -6,33 +9,55 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/key"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/key"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/ul0gic/ctsnare/internal/domain"
 	"github.com/ul0gic/ctsnare/internal/enrichment"
+	"github.com/ul0gic/ctsnare/internal/link"
 )
 
 const (
-	viewFeed     = 0
-	viewExplorer = 1
-	viewNetwork  = 2
-	viewDetail   = 3
-	viewFilter   = 4
-	viewHelp     = 5
+	viewFeed      = 0
+	viewExplorer  = 1
+	viewNetwork   = 2
+	viewDetail    = 3
+	viewFilter    = 4
+	viewHelp      = 5
+	viewCampaigns = 6
 )
 
-// AppModel is the root Bubble Tea model that manages view switching and message routing.
+type Store interface {
+	domain.Store
+	domain.CampaignStore
+	domain.CategoryCounter
+	domain.CampaignTraitReader
+	link.Store
+}
+
+// Does:  Records one place the user drilled out of, with what is needed to show it again.
+type navFrame struct {
+	view  int
+	label string
+	// Does:  Hold the explorer under a detail view, which a link's drill-down replaces: its filter, name and row.
+	filter domain.QueryFilter
+	place  string
+	cursor int
+	hit    domain.Hit
+}
+
 type AppModel struct {
 	activeView  int
-	prevView    int // view to restore when the help overlay is dismissed
+	prevView    int
+	back        []navFrame
 	feed        FeedModel
 	explorer    ExplorerModel
 	network     NetworkModel
+	campaigns   CampaignsModel
 	detail      *DetailModel
 	filter      *FilterModel
 	keys        KeyMap
-	store       domain.Store
+	store       Store
 	width       int
 	height      int
 	hitChan     <-chan domain.Hit
@@ -41,10 +66,8 @@ type AppModel struct {
 	discardChan <-chan string
 }
 
-// NewApp creates a new root TUI application model. A nil store or nil channels
-// are tolerated: the TUI then opens without polling or enrichment.
 func NewApp(
-	store domain.Store,
+	store Store,
 	hitChan <-chan domain.Hit,
 	statsChan <-chan PollStats,
 	enrichChan <-chan enrichment.EnrichResult,
@@ -56,6 +79,7 @@ func NewApp(
 		feed:        NewFeedModel(profile),
 		explorer:    NewExplorerModel(store),
 		network:     NewNetworkModel(store),
+		campaigns:   NewCampaignsModel(store),
 		keys:        DefaultKeyMap(),
 		store:       store,
 		hitChan:     hitChan,
@@ -67,6 +91,7 @@ func NewApp(
 
 func (m AppModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{
+		tea.RequestBackgroundColor,
 		m.explorer.Init(),
 		m.network.Init(),
 	}
@@ -87,10 +112,10 @@ func (m AppModel) Init() tea.Cmd {
 
 func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.WindowSizeMsg:
-		return m.resizeAll(msg), nil
+	case tea.WindowSizeMsg, tea.BackgroundColorMsg:
+		return m.handleTerminalMsg(msg), nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if handled, model, cmd := m.handleGlobalKey(msg); handled {
 			return model, cmd
 		}
@@ -98,39 +123,38 @@ func (m AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case HitMsg, EnrichmentMsg, DiscardedDomainMsg, discardTickMsg, StatsMsg:
 		return m.handleStreamMsg(msg)
 
-	case HitsLoadedMsg, DeleteHitsMsg, deleteStatusMsg, BookmarkToggleMsg, ClustersLoadedMsg:
+	case HitsLoadedMsg, DeleteHitsMsg, deleteStatusMsg, BookmarkToggleMsg, ClustersLoadedMsg, CampaignsLoadedMsg:
 		return m.handleDataMsg(msg)
 
 	case ShowDetailMsg:
 		return m.showDetail(msg)
 
-	case SubdomainCountMsg:
+	case SubdomainCountMsg, FactsLoadedMsg:
 		if m.detail != nil {
 			*m.detail, _ = m.detail.Update(msg)
 		}
 		return m, nil
 
-	case ShowSubdomainsMsg, ShowClusterMsg, SwitchViewMsg, FilterAppliedMsg, FilterCancelledMsg:
+	case ShowSubdomainsMsg, ShowClusterMsg, ShowCampaignMsg, ShowFactMsg, SwitchViewMsg, FilterAppliedMsg, FilterCancelledMsg:
 		return m.handleNavMsg(msg)
 	}
 
 	return m.delegateToView(msg)
 }
 
-// handleDataMsg routes a store result to its owning view (network owns
-// ClustersLoadedMsg, explorer the rest) so off-screen tables stay current.
 func (m AppModel) handleDataMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
-	if _, ok := msg.(ClustersLoadedMsg); ok {
+	switch msg.(type) {
+	case ClustersLoadedMsg:
 		m.network, cmd = m.network.Update(msg)
-		return m, cmd
+	case CampaignsLoadedMsg:
+		m.campaigns, cmd = m.campaigns.Update(msg)
+	default:
+		m.explorer, cmd = m.explorer.Update(msg)
 	}
-	m.explorer, cmd = m.explorer.Update(msg)
 	return m, cmd
 }
 
-// handleStreamMsg processes async feed-streaming messages (hits, enrichment,
-// discards, ticks, stats), re-arming each channel wait to continue the stream.
 func (m AppModel) handleStreamMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case HitMsg:
@@ -150,25 +174,19 @@ func (m AppModel) handleStreamMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// handleNavMsg processes the view-navigation messages that switch the active
-// view and (un)mount the detail/filter overlays.
 func (m AppModel) handleNavMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case ShowSubdomainsMsg:
-		m.activeView = viewExplorer
-		m.detail = nil
-		return m, m.explorer.SetFilter(domain.QueryFilter{
-			BaseDomain: msg.BaseDomain,
-			Limit:      500,
-		})
+		return m.drill(msg.Label, domain.QueryFilter{BaseDomain: msg.BaseDomain, Limit: 500})
 
 	case ShowClusterMsg:
-		m.activeView = viewExplorer
-		m.detail = nil
-		return m, m.explorer.SetFilter(domain.QueryFilter{
-			SharedIP: msg.IP,
-			Limit:    500,
-		})
+		return m.drill(msg.Label, domain.QueryFilter{SharedIP: msg.IP, Limit: 500})
+
+	case ShowCampaignMsg:
+		return m.drill(msg.Label, domain.QueryFilter{CampaignID: msg.ID, Limit: 500})
+
+	case ShowFactMsg:
+		return m.drill(msg.Label, domain.QueryFilter{FactKind: msg.Kind, FactValue: msg.Value, Limit: 500})
 
 	case SwitchViewMsg:
 		m.activeView = msg.View
@@ -183,6 +201,7 @@ func (m AppModel) handleNavMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case FilterAppliedMsg:
 		m.activeView = viewExplorer
 		m.filter = nil
+		m.explorer.place = ""
 		return m, m.explorer.SetFilter(msg.Filter)
 
 	case FilterCancelledMsg:
@@ -193,20 +212,104 @@ func (m AppModel) handleNavMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// showDetail opens the detail view for a hit, sizes it to the terminal, and
-// kicks off the async subdomain-count query.
 func (m AppModel) showDetail(msg ShowDetailMsg) (tea.Model, tea.Cmd) {
-	d := NewDetailModel(msg.Hit, m.store)
+	m.back = append(m.back, m.frame())
+	return m.openDetail(msg.Hit)
+}
+
+func (m AppModel) openDetail(hit domain.Hit) (tea.Model, tea.Cmd) {
+	d := NewDetailModel(hit, m.store)
 	d.width = m.width
 	d.height = m.height
 	m.detail = &d
 	m.activeView = viewDetail
 	*m.detail, _ = m.detail.Update(tea.WindowSizeMsg{Width: m.width, Height: m.height})
+	m.syncTrail()
 	return m, m.detail.Init()
 }
 
-// delegateToView forwards an otherwise-unhandled message to the active view's
-// sub-model.
+// Does:  Describes the active view as a place Esc can return to.
+func (m AppModel) frame() navFrame {
+	f := navFrame{view: m.activeView}
+	switch m.activeView {
+	case viewExplorer:
+		f.label = m.explorer.placeLabel()
+	case viewNetwork:
+		f.label = "Network"
+	case viewCampaigns:
+		f.label = "Campaigns"
+	case viewDetail:
+		if m.detail != nil {
+			f.label = m.detail.hit.Domain
+			f.hit = m.detail.hit
+		}
+		f.filter = m.explorer.filter
+		f.place = m.explorer.place
+		f.cursor = m.explorer.table.Cursor()
+	default:
+		f.label = "Feed"
+	}
+	return f
+}
+
+// Does:  Leaves the active view for the explorer listing one thing's hits, remembering the view left.
+func (m AppModel) drill(label string, f domain.QueryFilter) (tea.Model, tea.Cmd) {
+	m.back = append(m.back, m.frame())
+	m.activeView = viewExplorer
+	m.detail = nil
+	m.explorer.barFocus = false
+	m.explorer.place = label
+	cmd := m.explorer.SetFilter(f)
+	m.syncTrail()
+	return m, cmd
+}
+
+// Does:  Returns to the place last drilled out of; with none left, clears the explorer's filter.
+func (m AppModel) goBack() (tea.Model, tea.Cmd) {
+	if len(m.back) == 0 {
+		if m.activeView != viewExplorer || !m.explorer.hasFilter() {
+			return m, nil
+		}
+		m.explorer.place = ""
+		return m, m.explorer.SetFilter(domain.QueryFilter{})
+	}
+
+	f := m.back[len(m.back)-1]
+	m.back = m.back[:len(m.back)-1]
+
+	if f.view == viewDetail {
+		m.explorer.place = f.place
+		m.explorer.restoreCursor = f.cursor
+		reload := m.explorer.SetFilter(f.filter)
+		model, open := m.openDetail(f.hit)
+		return model, tea.Batch(reload, open)
+	}
+
+	var cmd tea.Cmd
+	// Why: A list drilled into from another tab is that tab's detail, so leaving it returns the explorer to all hits.
+	if m.activeView == viewExplorer && f.view != viewExplorer {
+		m.explorer.place = ""
+		cmd = m.explorer.SetFilter(domain.QueryFilter{})
+	}
+	m.detail = nil
+	m.activeView = f.view
+	m.syncTrail()
+	return m, cmd
+}
+
+// Does:  Hands the views the names of the places behind them, for the breadcrumb and the Esc hint.
+func (m *AppModel) syncTrail() {
+	trail := make([]string, 0, len(m.back))
+	for _, f := range m.back {
+		trail = append(trail, f.label)
+	}
+	m.explorer.trail = trail
+	if m.detail != nil {
+		m.detail.trail = trail
+		m.detail.refresh()
+	}
+}
+
 func (m AppModel) delegateToView(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch m.activeView {
@@ -216,6 +319,8 @@ func (m AppModel) delegateToView(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.explorer, cmd = m.explorer.Update(msg)
 	case viewNetwork:
 		m.network, cmd = m.network.Update(msg)
+	case viewCampaigns:
+		m.campaigns, cmd = m.campaigns.Update(msg)
 	case viewDetail:
 		if m.detail != nil {
 			*m.detail, cmd = m.detail.Update(msg)
@@ -228,8 +333,6 @@ func (m AppModel) delegateToView(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// rearm returns the command that waits for the next value on ch, or nil when
-// ch is not wired up (so the TUI never blocks on a missing channel).
 func rearm[T any](ch <-chan T, wait func(<-chan T) tea.Cmd) tea.Cmd {
 	if ch == nil {
 		return nil
@@ -237,13 +340,26 @@ func rearm[T any](ch <-chan T, wait func(<-chan T) tea.Cmd) tea.Cmd {
 	return wait(ch)
 }
 
-// resizeAll propagates a window-size change to every sub-model.
+func (m AppModel) handleTerminalMsg(msg tea.Msg) AppModel {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		return m.resizeAll(msg)
+	case tea.BackgroundColorMsg:
+		hasDarkBackground = msg.IsDark()
+		if m.width > 0 {
+			return m.resizeAll(tea.WindowSizeMsg{Width: m.width, Height: m.height})
+		}
+	}
+	return m
+}
+
 func (m AppModel) resizeAll(msg tea.WindowSizeMsg) AppModel {
 	m.width = msg.Width
 	m.height = msg.Height
 	m.feed, _ = m.feed.Update(msg)
 	m.explorer, _ = m.explorer.Update(msg)
 	m.network, _ = m.network.Update(msg)
+	m.campaigns, _ = m.campaigns.Update(msg)
 	if m.detail != nil {
 		*m.detail, _ = m.detail.Update(msg)
 	}
@@ -253,8 +369,6 @@ func (m AppModel) resizeAll(msg tea.WindowSizeMsg) AppModel {
 	return m
 }
 
-// forwardToFeed delivers a message to the feed sub-model, batching its command
-// with the next channel-wait (rearm is nil when that channel isn't wired up).
 func (m AppModel) forwardToFeed(msg tea.Msg, rearm tea.Cmd) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.feed, cmd = m.feed.Update(msg)
@@ -264,19 +378,16 @@ func (m AppModel) forwardToFeed(msg tea.Msg, rearm tea.Cmd) (tea.Model, tea.Cmd)
 	return m, tea.Batch(cmd, rearm)
 }
 
-// handleGlobalKey processes app-level bindings that take precedence over the
-// active view, returning handled=true when it consumed the key.
-func (m AppModel) handleGlobalKey(msg tea.KeyMsg) (handled bool, model tea.Model, cmd tea.Cmd) {
+func (m AppModel) handleGlobalKey(msg tea.KeyPressMsg) (handled bool, model tea.Model, cmd tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		return true, m, tea.Quit
 	}
 
-	// The help overlay is modal: it handles its own dismissal and swallows the rest.
 	if m.activeView == viewHelp {
 		return m.handleHelpKey(msg)
 	}
 
-	// q is a typeable character in the filter overlay, so don't quit there.
+	// Why: q is typeable in the filter overlay, so it quits only outside it.
 	if key.Matches(msg, m.keys.Quit) && m.activeView != viewFilter {
 		return true, m, tea.Quit
 	}
@@ -292,10 +403,24 @@ func (m AppModel) handleGlobalKey(msg tea.KeyMsg) (handled bool, model tea.Model
 	return false, m, nil
 }
 
-// handleOverlayKey opens the help or filter overlays. It returns handled=false
-// when no overlay-opening key matched.
-func (m AppModel) handleOverlayKey(msg tea.KeyMsg) (handled bool, model tea.Model, cmd tea.Cmd) {
-	// "?" is a typeable character in the filter overlay, so don't toggle help there.
+// Why: The filter overlay and the explorer's confirm prompt each use Esc to cancel themselves.
+func (m AppModel) escGoesBack() bool {
+	switch m.activeView {
+	case viewFilter:
+		return false
+	case viewExplorer:
+		return m.explorer.confirmAction == ""
+	}
+	return true
+}
+
+func (m AppModel) handleOverlayKey(msg tea.KeyPressMsg) (handled bool, model tea.Model, cmd tea.Cmd) {
+	if key.Matches(msg, m.keys.Escape) && m.escGoesBack() {
+		model, cmd := m.goBack()
+		return true, model, cmd
+	}
+
+	// Why: ? is typeable in the filter overlay, so it opens help only outside it.
 	if key.Matches(msg, m.keys.Help) && m.activeView != viewFilter {
 		m.prevView = m.activeView
 		m.activeView = viewHelp
@@ -311,18 +436,15 @@ func (m AppModel) handleOverlayKey(msg tea.KeyMsg) (handled bool, model tea.Mode
 	return false, m, nil
 }
 
-// handleHelpKey processes a key while the modal help overlay is active: ?, esc,
-// and q return to the previous view; all other keys are swallowed.
-func (m AppModel) handleHelpKey(msg tea.KeyMsg) (handled bool, model tea.Model, cmd tea.Cmd) {
+func (m AppModel) handleHelpKey(msg tea.KeyPressMsg) (handled bool, model tea.Model, cmd tea.Cmd) {
 	if key.Matches(msg, m.keys.Help) || key.Matches(msg, m.keys.Escape) || key.Matches(msg, m.keys.Quit) {
 		m.activeView = m.prevView
 	}
 	return true, m, nil
 }
 
-// openFilterOverlay mounts a fresh filter overlay sized to the terminal.
 func (m AppModel) openFilterOverlay() AppModel {
-	f := NewFilterModel()
+	f := NewFilterModel(m.explorer.typeNames(), m.explorer.filter.Category)
 	f.width = m.width
 	f.height = m.height
 	m.filter = &f
@@ -330,13 +452,19 @@ func (m AppModel) openFilterOverlay() AppModel {
 	return m
 }
 
-// handleTab cycles feed → explorer → network → feed; each data view reloads
-// from the DB on entry to reflect the latest committed state.
 func (m AppModel) handleTab() (handled bool, model tea.Model, cmd tea.Cmd) {
+	// Why: Tab leaves a drill-down for the top level, so nothing drilled stays behind as a hidden filter.
+	if len(m.back) > 0 {
+		m.back = nil
+		m.explorer.place = ""
+		m.explorer.clearFilter()
+		m.syncTrail()
+	}
 	switch m.activeView {
 	case viewFeed:
 		m.activeView = viewExplorer
-		// Fresh load reflects committed deletions, so drop the per-cycle guard.
+		m.explorer.barFocus = false
+		// Why: A fresh load already reflects committed deletions, so the deleted-row guard starts empty.
 		m.explorer.loading = true
 		m.explorer.deletedSet = make(map[string]bool)
 		return true, m, m.explorer.loadHitsCmd()
@@ -345,14 +473,17 @@ func (m AppModel) handleTab() (handled bool, model tea.Model, cmd tea.Cmd) {
 		var c tea.Cmd
 		m.network, c = m.network.reload()
 		return true, m, c
+	case viewNetwork:
+		m.activeView = viewCampaigns
+		var c tea.Cmd
+		m.campaigns, c = m.campaigns.reload()
+		return true, m, c
 	default:
 		m.activeView = viewFeed
 		return true, m, nil
 	}
 }
 
-// applyEnrichment propagates enrichment data for a domain into the feed,
-// explorer cache, and the detail view if it is currently showing that domain.
 func (m AppModel) applyEnrichment(msg EnrichmentMsg) {
 	apply := func(h *domain.Hit) {
 		h.IsLive = msg.IsLive
@@ -378,7 +509,14 @@ func (m AppModel) applyEnrichment(msg EnrichmentMsg) {
 	}
 }
 
-func (m AppModel) View() string {
+func (m AppModel) View() tea.View {
+	v := tea.NewView(m.viewContent())
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeAllMotion
+	return v
+}
+
+func (m AppModel) viewContent() string {
 	if m.activeView == viewHelp {
 		return renderHelpOverlay(m.keys, m.width, m.height)
 	}
@@ -394,11 +532,12 @@ func (m AppModel) View() string {
 	if m.activeView == viewNetwork {
 		return m.network.View()
 	}
+	if m.activeView == viewCampaigns {
+		return m.campaigns.View()
+	}
 	return m.feed.View()
 }
 
-// renderHelpOverlay renders a centered modal of all bindings — the only
-// discoverable surface for the explorer keys that don't fit the compact help bar.
 func renderHelpOverlay(keys KeyMap, width, height int) string {
 	title := StyleTitle.Render("Keyboard Shortcuts")
 
@@ -416,10 +555,17 @@ func renderHelpOverlay(keys KeyMap, width, height int) string {
 		b.WriteByte('\n')
 	}
 
+	b.WriteString(StyleTitle.Render("What the views show") + "\n\n")
+	for _, line := range helpLegend {
+		b.WriteString(StyleHelpKey.Render(fmt.Sprintf("%-10s", line[0])))
+		b.WriteString(StyleHelpDesc.Render(line[1]))
+		b.WriteByte('\n')
+	}
+
 	footer := StyleHelpKey.Render("?/esc/q") + StyleHelpDesc.Render(" close")
 	content := lipgloss.JoinVertical(lipgloss.Left, title, "", strings.TrimRight(b.String(), "\n"), "", footer)
 
-	panelWidth := 40
+	panelWidth := 86
 	if width > 0 && width < panelWidth+4 {
 		panelWidth = width - 4
 	}
@@ -427,12 +573,44 @@ func renderHelpOverlay(keys KeyMap, width, height int) string {
 	return lipgloss.Place(
 		width, height,
 		lipgloss.Center, lipgloss.Center,
-		StyleBorder.Width(panelWidth).Padding(1, 2).Render(content),
+		StyleBorder.Width(panelWidth+2).Padding(1, 2).Render(content),
 	)
 }
 
-// renderTabBar renders the shared tab bar in a rounded border box, with extra
-// as right-aligned metadata (e.g. hit count, time).
+var helpLegend = [][2]string{
+	{"Feed", "every certificate name that scored, as it is issued"},
+	{"Explorer", "the stored hits; Enter opens one, Esc goes back"},
+	{"Network", "IP addresses that two or more hits resolve to"},
+	{"Campaigns", "bursts of similar names issued together by one issuer"},
+	{"[L]", "the site answered when it was probed"},
+	{"~word", "the name looks like the word without spelling it exactly"},
+	{"Shape", "what a campaign's names look like: alnum:5 is 5 letters and digits"},
+	{"State", "staged: none answers yet; live: one answers; dark: none answers now"},
+	{"Links", "other stored sites that share a key, page, kit or host with a hit"},
+}
+
+// Does:  Joins the places behind a view and the view itself into a breadcrumb, dropping the oldest when it is too wide.
+func renderTrail(trail []string, here string, maxWidth int) string {
+	parts := append(append([]string{}, trail...), here)
+	for len(parts) > 1 && lipgloss.Width(strings.Join(parts, " › ")) > maxWidth {
+		parts = parts[1:]
+		parts[0] = "… › " + strings.TrimPrefix(parts[0], "… › ")
+	}
+	return strings.Join(parts, " › ")
+}
+
+// Does:  Draws the one dim line under a panel's title that says what the view lists.
+func renderExplain(text string, width int) string {
+	return " " + StyleHelpDesc.Render(truncate(text, max(1, width-4)))
+}
+
+func backHint(trail []string) string {
+	if len(trail) == 0 {
+		return ""
+	}
+	return "=back to " + truncate(trail[len(trail)-1], 24)
+}
+
 func renderTabBar(activeView, width int, extra string) string {
 	appName := StyleAppName.Render("ctsnare")
 
@@ -443,6 +621,7 @@ func renderTabBar(activeView, width int, extra string) string {
 		{"Feed", viewFeed},
 		{"Explorer", viewExplorer},
 		{"Network", viewNetwork},
+		{"Campaigns", viewCampaigns},
 	}
 	if activeView == viewDetail {
 		tabs = append(tabs, struct {
@@ -466,28 +645,26 @@ func renderTabBar(activeView, width int, extra string) string {
 		right = StyleHelpDesc.Render(extra) + " "
 	}
 
-	innerWidth := width - 2 // account for left+right border chars
+	innerWidth := width - 2
 	if innerWidth < 1 {
 		innerWidth = 1
 	}
 	gap := strings.Repeat(" ", max(0, innerWidth-lipgloss.Width(left)-lipgloss.Width(right)))
 	content := left + gap + right
 
-	return StylePanel.Width(width - 2).Render(content)
+	return StylePanel.Width(width).Render(content)
 }
 
-// renderTitledPanel wraps content in a rounded border box with a title inlined in the top border.
-// The title appears after the top-left corner: ╭─ Title ───...─╮
 func renderTitledPanel(title, content string, width int) string {
 	border := lipgloss.RoundedBorder()
-	innerWidth := width - 2 // left + right border chars
+	innerWidth := width - 2
 	if innerWidth < 1 {
 		innerWidth = 1
 	}
 
 	titleRendered := " " + title + " "
 	titleLen := lipgloss.Width(titleRendered)
-	remaining := innerWidth - 1 - titleLen // 1 for the dash after corner
+	remaining := innerWidth - 1 - titleLen
 	if remaining < 0 {
 		remaining = 0
 	}
@@ -512,12 +689,10 @@ func renderTitledPanel(title, content string, width int) string {
 	return topBorder + "\n" + body.String() + bottomBorder
 }
 
-// formatClock returns the current time formatted as HH:MM.
 func formatClock() string {
 	return time.Now().Format("15:04")
 }
 
-// formatNumber adds commas to a number for readability (e.g. 12847 -> "12,847").
 func formatNumber(n int64) string {
 	s := strconv.FormatInt(n, 10)
 	if len(s) <= 3 {
@@ -537,7 +712,6 @@ func formatNumber(n int64) string {
 	return result.String()
 }
 
-// waitForHit returns a tea.Cmd that reads from the hit channel and sends a HitMsg.
 func waitForHit(ch <-chan domain.Hit) tea.Cmd {
 	return func() tea.Msg {
 		hit, ok := <-ch
@@ -548,7 +722,6 @@ func waitForHit(ch <-chan domain.Hit) tea.Cmd {
 	}
 }
 
-// waitForStats returns a tea.Cmd that reads from the stats channel and sends a StatsMsg.
 func waitForStats(ch <-chan PollStats) tea.Cmd {
 	return func() tea.Msg {
 		stats, ok := <-ch
@@ -559,8 +732,6 @@ func waitForStats(ch <-chan PollStats) tea.Cmd {
 	}
 }
 
-// waitForEnrichment returns a tea.Cmd that reads from the enrichment channel
-// and converts the result to an EnrichmentMsg for TUI consumption.
 func waitForEnrichment(ch <-chan enrichment.EnrichResult) tea.Cmd {
 	return func() tea.Msg {
 		result, ok := <-ch
@@ -577,8 +748,6 @@ func waitForEnrichment(ch <-chan enrichment.EnrichResult) tea.Cmd {
 	}
 }
 
-// waitForDiscard returns a tea.Cmd that reads from the discard channel
-// and converts the domain name to a DiscardedDomainMsg.
 func waitForDiscard(ch <-chan string) tea.Cmd {
 	return func() tea.Msg {
 		domain, ok := <-ch

@@ -1,3 +1,6 @@
+// Does:  Defines the profiles commands that list keyword profiles and show one with its effective skip suffixes.
+// Holds: Custom profiles come from the same config file every other command loads.
+
 package cmd
 
 import (
@@ -16,13 +19,14 @@ var profilesCmd = &cobra.Command{
 	Long: `List all available keyword profiles or inspect a specific profile's
 keywords, suspicious TLDs, and skip suffixes.
 
-Built-in profiles: crypto, phishing, ai, all.
-Custom profiles are loaded from the config file (--config).
+Built-in profiles, one per scam type: ` + builtinProfileList() + `.
+Custom profiles are loaded from the config file (--config); one with
+extends = "<built-in>" adds its words to that built-in.
 
 Examples:
   ctsnare profiles
-  ctsnare profiles show crypto
-  ctsnare profiles show ai
+  ctsnare profiles show delivery
+  ctsnare profiles show drainer
   ctsnare profiles show all`,
 	RunE: runProfilesList,
 }
@@ -34,11 +38,15 @@ var profilesShowCmd = &cobra.Command{
 and the effective skip suffix list (globals + user additions - user removals).
 
 Examples:
-  ctsnare profiles show crypto
-  ctsnare profiles show phishing
+  ctsnare profiles show account
+  ctsnare profiles show casino
   ctsnare profiles show all`,
 	Args: cobra.ExactArgs(1),
 	RunE: runProfilesShow,
+}
+
+func builtinProfileList() string {
+	return strings.Join(profile.BuiltinNames(), ", ")
 }
 
 func init() {
@@ -46,16 +54,14 @@ func init() {
 	rootCmd.AddCommand(profilesCmd)
 }
 
-// newProfileManager creates a profile.Manager wired with custom profiles from config.
 func newProfileManager() (*profile.Manager, error) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := loadConfig()
 	if err != nil {
 		return nil, fmt.Errorf("loading config: %w", err)
 	}
 	return profile.NewManager(cfg.CustomProfiles), nil
 }
 
-// runProfilesList lists all available profiles with their descriptions.
 func runProfilesList(_ *cobra.Command, _ []string) error {
 	mgr, err := newProfileManager()
 	if err != nil {
@@ -79,10 +85,8 @@ func runProfilesList(_ *cobra.Command, _ []string) error {
 	return nil
 }
 
-// runProfilesShow displays full details for a named profile, including the
-// effective skip suffix list with user overrides applied.
 func runProfilesShow(_ *cobra.Command, args []string) error {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
@@ -99,8 +103,6 @@ func runProfilesShow(_ *cobra.Command, args []string) error {
 	return nil
 }
 
-// PrintProfileDetail prints the full details of a profile to stdout.
-// If overrides has additions or removals, annotates skip suffixes accordingly.
 func PrintProfileDetail(p *domain.Profile, overrides config.SkipOverrides) {
 	fmt.Printf("Profile: %s\n", p.Name)
 	if p.Description != "" {

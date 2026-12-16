@@ -1,3 +1,6 @@
+// Does:  Writes hits as a table, JSON lines or CSV, and database statistics as text, to any writer.
+// Holds: Every formatter returns the first write or encode error instead of dropping it.
+
 package cmd
 
 import (
@@ -8,11 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/ul0gic/ctsnare/internal/domain"
+	"github.com/ul0gic/ctsnare/internal/domainutil"
 )
 
-// FormatTable writes hits as a formatted ASCII table.
 func FormatTable(hits []domain.Hit, w io.Writer) error {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	_, err := fmt.Fprintln(tw, "SEVERITY\tSCORE\tDOMAIN\tKEYWORDS\tISSUER\tTIMESTAMP")
@@ -40,7 +44,7 @@ func FormatTable(hits []domain.Hit, w io.Writer) error {
 		}
 
 		_, err := fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\n",
-			hit.Severity, hit.Score, domainStr, kw, issuer, ts)
+			severityName(hit.Severity), hit.Score, domainStr, kw, issuer, ts)
 		if err != nil {
 			return fmt.Errorf("writing table row: %w", err)
 		}
@@ -48,7 +52,6 @@ func FormatTable(hits []domain.Hit, w io.Writer) error {
 	return tw.Flush()
 }
 
-// FormatJSON writes hits as one JSON object per line (JSONL).
 func FormatJSON(hits []domain.Hit, w io.Writer) error {
 	enc := json.NewEncoder(w)
 	for _, hit := range hits {
@@ -59,7 +62,6 @@ func FormatJSON(hits []domain.Hit, w io.Writer) error {
 	return nil
 }
 
-// FormatCSV writes hits as CSV with a header row.
 func FormatCSV(hits []domain.Hit, w io.Writer) error {
 	cw := csv.NewWriter(w)
 	header := []string{
@@ -67,20 +69,25 @@ func FormatCSV(hits []domain.Hit, w io.Writer) error {
 		"ct_log", "profile", "session", "timestamp",
 		"is_live", "resolved_ips", "hosting_provider", "http_status", "bookmarked",
 		"base_domain",
+		"campaign_id", "cert_not_after", "logged_at", "page_title", "favicon_sha256",
 	}
 	if err := cw.Write(header); err != nil {
 		return fmt.Errorf("writing CSV header: %w", err)
 	}
 
 	for _, hit := range hits {
+		campaignID := ""
+		if hit.CampaignID != 0 {
+			campaignID = strconv.FormatInt(hit.CampaignID, 10)
+		}
 		row := []string{
 			string(hit.Severity),
 			strconv.Itoa(hit.Score),
-			hit.Domain,
+			domainutil.CSVCell(hit.Domain),
 			strings.Join(hit.Keywords, ";"),
-			hit.Issuer,
-			hit.IssuerCN,
-			hit.CTLog,
+			domainutil.CSVCell(hit.Issuer),
+			domainutil.CSVCell(hit.IssuerCN),
+			domainutil.CSVCell(hit.CTLog),
 			hit.Profile,
 			hit.Session,
 			hit.CreatedAt.Format("2006-01-02T15:04:05Z"),
@@ -89,7 +96,12 @@ func FormatCSV(hits []domain.Hit, w io.Writer) error {
 			hit.HostingProvider,
 			strconv.Itoa(hit.HTTPStatus),
 			strconv.FormatBool(hit.Bookmarked),
-			hit.BaseDomain,
+			domainutil.CSVCell(hit.BaseDomain),
+			campaignID,
+			csvTime(hit.CertNotAfter),
+			csvTime(hit.LoggedAt),
+			domainutil.CSVCell(hit.PageTitle),
+			hit.FaviconSHA256,
 		}
 		if err := cw.Write(row); err != nil {
 			return fmt.Errorf("writing CSV row: %w", err)
@@ -99,8 +111,29 @@ func FormatCSV(hits []domain.Hit, w io.Writer) error {
 	return cw.Error()
 }
 
-// errWriter records the first write error so a run of formatted writes needs no
-// per-call error check.
+func csvTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02T15:04:05Z")
+}
+
+// Why: A hit with no severity scored 0, and text output names that as none where JSON keeps the stored empty string.
+func severityName(s domain.Severity) string {
+	if s == "" {
+		return "none"
+	}
+	return string(s)
+}
+
+// Why: A zero time means none here, and the year 1 would read as a real date.
+func jsonTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
 type errWriter struct {
 	w   io.Writer
 	err error
@@ -113,7 +146,6 @@ func (ew *errWriter) printf(format string, args ...any) {
 	_, ew.err = fmt.Fprintf(ew.w, format, args...)
 }
 
-// FormatStats writes database statistics in a human-readable format.
 func FormatStats(stats domain.DBStats, w io.Writer) error {
 	ew := &errWriter{w: w}
 

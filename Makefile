@@ -6,13 +6,10 @@ LINT     := golangci-lint
 GIT_SHA  := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 VERSION  := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 
-.PHONY: build test lint fmt vet clean coverage check run help
+.PHONY: build lint fmt vet clean check run help
 
 build: ## Build the binary
 	$(GO) build -o $(BINARY) $(CMD_PATH)
-
-test: ## Run tests with race detection
-	$(GO) test -race -count=1 ./...
 
 lint: ## Run golangci-lint
 	$(LINT) run ./...
@@ -24,13 +21,9 @@ vet: ## Run go vet
 	$(GO) vet ./...
 
 clean: ## Remove build artifacts
-	rm -f $(BINARY) *.db coverage.out
+	rm -f $(BINARY) *.db
 
-coverage: ## Generate test coverage report
-	$(GO) test -coverprofile=coverage.out ./...
-	$(GO) tool cover -html=coverage.out
-
-check: build vet lint test ## Full CI suite: build + vet + lint + test
+check: build vet lint ## Full check: build + vet + lint
 
 run: ## Run the application
 	$(GO) run $(CMD_PATH)

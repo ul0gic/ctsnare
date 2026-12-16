@@ -1,3 +1,6 @@
+// Does:  Defines the root ctsnare command, its persistent flags and the logging every command starts with.
+// Holds: Logs reach stderr only under --verbose and are discarded otherwise, so stdout holds only command output.
+
 package cmd
 
 import (
@@ -39,8 +42,6 @@ func init() {
 	}
 }
 
-// initLogging sets the global slog logger from --verbose: JSON/Debug when set,
-// otherwise discarded so log lines don't corrupt the TUI.
 func initLogging(_ *cobra.Command, _ []string) error {
 	var handler slog.Handler
 
@@ -49,6 +50,7 @@ func initLogging(_ *cobra.Command, _ []string) error {
 			Level: slog.LevelDebug,
 		})
 	} else {
+		// Why: Log lines written to the terminal would draw over the TUI.
 		handler = slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
 			Level: slog.LevelInfo,
 		})
@@ -58,7 +60,6 @@ func initLogging(_ *cobra.Command, _ []string) error {
 	return nil
 }
 
-// Execute runs the root command and returns any error.
 func Execute() error {
 	return rootCmd.Execute()
 }

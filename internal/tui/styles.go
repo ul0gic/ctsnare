@@ -1,100 +1,140 @@
+// Does:  Defines the TUI's palette and styles, each colour taking its light or dark side when rendered.
+// Holds: An adaptive colour reads hasDarkBackground at render time, so a palette change rebuilds no style.
+
 package tui
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"image/color"
 
-// Adaptive colors for light/dark terminal support.
-var (
-	colorHighSeverity = lipgloss.AdaptiveColor{Light: "#FF0000", Dark: "#FF4444"}
-	colorMedSeverity  = lipgloss.AdaptiveColor{Light: "#CC8800", Dark: "#FFAA00"}
-	colorLowSeverity  = lipgloss.AdaptiveColor{Light: "#008800", Dark: "#44CC44"}
-	colorMuted        = lipgloss.AdaptiveColor{Light: "#666666", Dark: "#888888"}
-	colorSubtle       = lipgloss.AdaptiveColor{Light: "#AAAAAA", Dark: "#555555"}
-	colorText         = lipgloss.AdaptiveColor{Light: "#1A1A1A", Dark: "#FAFAFA"}
-	colorStatusBg     = lipgloss.AdaptiveColor{Light: "#DDDDDD", Dark: "#333333"}
-	colorLive         = lipgloss.AdaptiveColor{Light: "#008800", Dark: "#22DD22"}
-	colorBookmark     = lipgloss.AdaptiveColor{Light: "#CC8800", Dark: "#FFD700"}
+	"charm.land/lipgloss/v2"
+	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
-// StyleHighSeverity renders high-severity items in bold red.
+var hasDarkBackground = true
+
+// Why: lipgloss/v2/compat has this type, but its package init queries the terminal on every command.
+type adaptiveColor struct {
+	Light color.Color
+	Dark  color.Color
+}
+
+func (c adaptiveColor) RGBA() (r, g, b, a uint32) {
+	if hasDarkBackground {
+		return c.Dark.RGBA()
+	}
+	return c.Light.RGBA()
+}
+
+var (
+	colorHighSeverity = adaptiveColor{Light: lipgloss.Color("#FF0000"), Dark: lipgloss.Color("#FF4444")}
+	colorMedSeverity  = adaptiveColor{Light: lipgloss.Color("#CC8800"), Dark: lipgloss.Color("#FFAA00")}
+	colorLowSeverity  = adaptiveColor{Light: lipgloss.Color("#008800"), Dark: lipgloss.Color("#44CC44")}
+	colorMuted        = adaptiveColor{Light: lipgloss.Color("#666666"), Dark: lipgloss.Color("#888888")}
+	colorSubtle       = adaptiveColor{Light: lipgloss.Color("#AAAAAA"), Dark: lipgloss.Color("#555555")}
+	colorText         = adaptiveColor{Light: lipgloss.Color("#1A1A1A"), Dark: lipgloss.Color("#FAFAFA")}
+	colorStatusBg     = adaptiveColor{Light: lipgloss.Color("#DDDDDD"), Dark: lipgloss.Color("#333333")}
+	colorLive         = adaptiveColor{Light: lipgloss.Color("#008800"), Dark: lipgloss.Color("#22DD22")}
+	colorBookmark     = adaptiveColor{Light: lipgloss.Color("#CC8800"), Dark: lipgloss.Color("#FFD700")}
+)
+
 var StyleHighSeverity = lipgloss.NewStyle().
 	Bold(true).
 	Foreground(colorHighSeverity)
 
-// StyleMedSeverity renders medium-severity items in bold yellow.
 var StyleMedSeverity = lipgloss.NewStyle().
 	Bold(true).
 	Foreground(colorMedSeverity)
 
-// StyleLowSeverity renders low-severity items in green.
 var StyleLowSeverity = lipgloss.NewStyle().
 	Foreground(colorLowSeverity)
 
-// StyleHelpKey renders keybinding keys in bold muted text.
 var StyleHelpKey = lipgloss.NewStyle().
 	Bold(true).
 	Foreground(colorMuted)
 
-// StyleHelpDesc renders keybinding descriptions in muted text.
 var StyleHelpDesc = lipgloss.NewStyle().
 	Foreground(colorMuted)
 
-// StyleTitle renders section titles with bold text and horizontal padding.
+var StyleRowChosen = lipgloss.NewStyle().
+	Bold(true).
+	Foreground(colorStatusBg).
+	Background(colorText)
+
 var StyleTitle = lipgloss.NewStyle().
 	Bold(true).
 	Padding(0, 1)
 
-// StyleBorder renders a container with a rounded border.
+// Why: Lip Gloss v2 counts the border in Width, so a box n columns wide inside it takes Width(n+2).
 var StyleBorder = lipgloss.NewStyle().
 	BorderStyle(lipgloss.RoundedBorder()).
 	BorderForeground(colorSubtle)
 
-// StyleLiveDomain renders live domains in bold green to indicate successful liveness probe.
 var StyleLiveDomain = lipgloss.NewStyle().
 	Bold(true).
 	Foreground(colorLive)
 
-// StyleBookmarked renders the bookmark indicator in gold/yellow.
 var StyleBookmarked = lipgloss.NewStyle().
 	Foreground(colorBookmark)
 
-// colorAppName is used for the "ctsnare" brand name in the tab bar.
-var colorAppName = lipgloss.AdaptiveColor{Light: "#008888", Dark: "#00AAAA"}
+var colorAppName = adaptiveColor{Light: lipgloss.Color("#008888"), Dark: lipgloss.Color("#00AAAA")}
 
-// StyleAppName renders the application name in cyan bold.
 var StyleAppName = lipgloss.NewStyle().
 	Bold(true).
 	Foreground(colorAppName)
 
-// StyleTabActive renders the active tab label with inverted colors.
 var StyleTabActive = lipgloss.NewStyle().
 	Bold(true).
 	Background(colorStatusBg).
 	Foreground(colorText).
 	Padding(0, 1)
 
-// StyleTabInactive renders inactive tab labels in muted text.
 var StyleTabInactive = lipgloss.NewStyle().
 	Foreground(colorMuted).
 	Padding(0, 1)
 
-// StylePanel renders a titled panel with a rounded border in subtle gray.
-// Use .Width() to set the panel width before rendering.
 var StylePanel = lipgloss.NewStyle().
 	BorderStyle(lipgloss.RoundedBorder()).
 	BorderForeground(colorSubtle)
 
-// StyleDottedSep renders a dotted separator line for detail view sections.
 var StyleDottedSep = lipgloss.NewStyle().
 	Foreground(colorSubtle)
 
-// StyleConfirmOverlay renders the confirmation prompt with a red background.
 var StyleConfirmOverlay = lipgloss.NewStyle().
 	Bold(true).
 	Background(colorHighSeverity).
 	Foreground(lipgloss.Color("#FFFFFF")).
 	Padding(0, 1)
 
-// SeverityStyle returns the appropriate style for the given severity level.
+var StyleType = lipgloss.NewStyle().
+	Foreground(colorAppName)
+
+var StyleLive = lipgloss.NewStyle().
+	Foreground(colorLive)
+
+var StyleStaged = lipgloss.NewStyle().
+	Foreground(colorMedSeverity)
+
+// Does:  Picks the colour of a score's severity band, as the explorer colours a hit's score.
+func scoreStyle(score int) lipgloss.Style {
+	return SeverityStyle(string(domain.SeverityFor(score)))
+}
+
+// Does:  Picks green for a live count when any site answered and dim when none did.
+func liveStyle(live int) lipgloss.Style {
+	if live > 0 {
+		return StyleLive
+	}
+	return StyleHelpDesc
+}
+
+// Does:  Renders a cell in its style, or plain on the highlighted row, whose background a styled cell's reset would cut short.
+func paint(style lipgloss.Style, text string, plain bool) string {
+	if plain {
+		return text
+	}
+	return style.Render(text)
+}
+
 func SeverityStyle(severity string) lipgloss.Style {
 	switch severity {
 	case "HIGH":

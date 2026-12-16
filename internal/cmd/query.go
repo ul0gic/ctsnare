@@ -1,3 +1,6 @@
+// Does:  Defines the query command: filters stored hits and prints them as a table, JSON or CSV.
+// Holds: A missing database is reported and never created by a query.
+
 package cmd
 
 import (
@@ -12,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/ul0gic/ctsnare/internal/config"
 	"github.com/ul0gic/ctsnare/internal/domain"
+	"github.com/ul0gic/ctsnare/internal/link"
 	"github.com/ul0gic/ctsnare/internal/storage"
 )
 
@@ -33,6 +37,10 @@ var (
 	queryProvider   string
 	queryBrand      string
 	querySharedIP   string
+	queryCampaign   int64
+	queryFavicon    string
+	queryFact       string
+	queryCloaked    bool
 )
 
 var queryCmd = &cobra.Command{
@@ -40,22 +48,27 @@ var queryCmd = &cobra.Command{
 	Short: "Search and filter stored hits",
 	Long: `Search the local database for stored hits matching the given filters.
 
-All flags are optional and composable — unset flags match everything.
+All flags are optional and combine; an unset flag matches everything.
 Results are sorted by score descending by default.
 
 Examples:
   ctsnare query
   ctsnare query --severity HIGH --format json
   ctsnare query --keyword casino --since 12h
-  ctsnare query --keyword wallet --severity HIGH --since 24h --format json | jq '.domain'
+  ctsnare query --keyword wallet --severity HIGH --since 24h --format json | jq '.Domain'
   ctsnare query --domain openai.com --session openai
   ctsnare query --signal burner-tld --signal numeric-sld --format csv
   ctsnare query --category hosted-abuse --since 24h
   ctsnare query --issuer "let's encrypt" --severity HIGH
   ctsnare query --provider cloudflare --live-only
-  ctsnare query --brand paypal --format json | jq -r '.domain'
-  ctsnare query --shared-ip 203.0.113.7 --format json | jq -r '.domain'`,
-	RunE: runQuery,
+  ctsnare query --brand paypal --format json | jq -r '.Domain'
+  ctsnare query --shared-ip 203.0.113.7 --format json | jq -r '.Domain'
+  ctsnare query --campaign 12
+  ctsnare query --favicon <sha256> --format csv
+  ctsnare query --fact key:<sha256>
+  ctsnare query --cloaked --format json`,
+	SilenceUsage: true,
+	RunE:         runQuery,
 }
 
 func init() {
@@ -71,18 +84,23 @@ func init() {
 	queryCmd.Flags().BoolVar(&queryBookmarked, "bookmarked", false, "show only bookmarked hits")
 	queryCmd.Flags().BoolVar(&queryLiveOnly, "live-only", false, "show only domains that responded to HTTP liveness probe")
 	queryCmd.Flags().StringArrayVar(&querySignals, "signal", nil, "filter by heuristic signal key (repeatable, AND; e.g. burner-tld, typosquat, hosted-abuse)")
-	queryCmd.Flags().StringVar(&queryCategory, "category", "", "filter by category: crypto, phishing, ai, hosted-abuse, tracker")
+	queryCmd.Flags().StringVar(&queryCategory, "category", "", "filter by category: a built-in profile name other than all ("+builtinProfileList()+"), hosted-abuse or tracker; older hits may carry crypto or phishing")
 	queryCmd.Flags().StringVar(&queryIssuer, "issuer", "", "filter by issuer substring, case-insensitive (matches issuer org or CN)")
 	queryCmd.Flags().StringVar(&queryProvider, "provider", "", "filter by hosting provider substring, case-insensitive")
 	queryCmd.Flags().StringVar(&queryBrand, "brand", "", "filter by brand name in any match form: exact, ~typosquat, or *homoglyph")
 	queryCmd.Flags().StringVar(&querySharedIP, "shared-ip", "", "filter to domains whose resolved IPs include this exact address (pivots into an infrastructure cluster)")
 
+	queryCmd.Flags().Int64Var(&queryCampaign, "campaign", 0, "filter to the members of this campaign id (see 'ctsnare campaigns')")
+	queryCmd.Flags().StringVar(&queryFavicon, "favicon", "", "filter to hits whose favicon has this SHA-256 (64 hex characters, as stored by 'watch --fingerprint')")
+
+	queryCmd.Flags().StringVar(&queryFact, "fact", "", "filter to hits carrying this fact, written kind:value (see 'ctsnare links'); common facts included")
+	queryCmd.Flags().BoolVar(&queryCloaked, "cloaked", false, "show only hits whose page differed between a browser and this tool when checked")
+
 	rootCmd.AddCommand(queryCmd)
 }
 
-// runQuery opens the database, queries hits with the given filters, and formats output.
 func runQuery(cmd *cobra.Command, _ []string) error {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
@@ -91,6 +109,13 @@ func runQuery(cmd *cobra.Command, _ []string) error {
 	since, err := parseSince(querySince)
 	if err != nil {
 		return fmt.Errorf("invalid --since value %q: %w", querySince, err)
+	}
+
+	var fact link.Fact
+	if queryFact != "" {
+		if fact, err = link.Parse(queryFact); err != nil {
+			return err
+		}
 	}
 
 	if _, statErr := os.Stat(cfg.DBPath); os.IsNotExist(statErr) {
@@ -122,9 +147,14 @@ func runQuery(cmd *cobra.Command, _ []string) error {
 		SortBy:   "score",
 		SortDir:  "DESC",
 		LiveOnly: queryLiveOnly,
+
+		CampaignID:    queryCampaign,
+		FaviconSHA256: queryFavicon,
+		FactKind:      string(fact.Kind()),
+		FactValue:     fact.Value(),
+		Cloaked:       queryCloaked,
 	}
-	// Apply the bookmark filter only when set: absent means no filter, whereas
-	// a false pointer would wrongly select only non-bookmarked hits.
+	// Why: An unset --bookmarked means no filter; a false pointer would select only hits that are not bookmarked.
 	if cmd.Flags().Changed("bookmarked") {
 		filter.Bookmarked = &queryBookmarked
 	}
@@ -137,8 +167,6 @@ func runQuery(cmd *cobra.Command, _ []string) error {
 	return WriteQueryOutput(hits, queryFormat)
 }
 
-// parseSince parses a duration, also accepting the "d" (day) suffix that
-// time.ParseDuration lacks (e.g. "7d" → 168h); empty means no time filter.
 func parseSince(s string) (time.Duration, error) {
 	if s == "" {
 		return 0, nil
@@ -153,7 +181,6 @@ func parseSince(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
-// WriteQueryOutput writes hits in the requested format to stdout.
 func WriteQueryOutput(hits []domain.Hit, format string) error {
 	if len(hits) == 0 {
 		fmt.Fprintln(os.Stderr, "No hits found matching the given filters.")

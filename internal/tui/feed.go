@@ -1,3 +1,6 @@
+// Does:  Streams new hits into a scrolling live feed with a stats bar and a top-keywords sidebar.
+// Holds: The feed lists at most maxFeedHits hits, newest first, and its list does not change while paused.
+
 package tui
 
 import (
@@ -7,28 +10,32 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/key"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
 const (
 	maxFeedHits       = 500
-	keywordSidebarMin = 120 // sidebar panel appears at 120+ cols
+	keywordSidebarMin = 120
 	topKeywordsCount  = 10
-	sidebarPanelWidth = 26 // including panel borders
+	sidebarPanelWidth = 26
+	feedKeywordWidth  = 22
+	feedIssuerWidth   = 15
 )
 
-// discardTickMsg fires periodically to keep the TUI responsive.
+// Why: The leading space, TIME (8), SEV (5), SC (2) and the spaces between them take 19 cells before DOMAIN.
+const feedLeadWidth = 19
+
+// Why: Each tick runs Update and View, so the clock stays current while no other message arrives.
 type discardTickMsg time.Time
 
-// FeedModel displays a live scrollable feed of domain hits from CT log polling.
 type FeedModel struct {
 	hits         []domain.Hit
 	discardCount int64
-	lowCount     int64 // LOW-scored hits filtered from display
+	lowCount     int64
 	viewport     viewport.Model
 	stats        PollStats
 	topKeywords  []domain.KeywordCount
@@ -37,11 +44,10 @@ type FeedModel struct {
 	width        int
 	height       int
 	ready        bool
-	autoScroll   bool // true when viewport tracks newest entries (top)
-	paused       bool // when true, new hits are counted but not added to display
+	autoScroll   bool
+	paused       bool
 }
 
-// NewFeedModel creates a new live feed view.
 func NewFeedModel(profile string) FeedModel {
 	return FeedModel{
 		hits:        make([]domain.Hit, 0, maxFeedHits),
@@ -77,53 +83,50 @@ func (m FeedModel) Update(msg tea.Msg) (FeedModel, tea.Cmd) {
 		m.stats = msg.Stats
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if key.Matches(msg, m.keys.Pause) {
 			m.paused = !m.paused
 			return m, nil
 		}
 		if m.ready {
 			m.viewport, cmd = m.viewport.Update(msg)
-			// Auto-scroll tracks the top; scrolling away from it pauses tracking.
-			m.autoScroll = m.viewport.YOffset == 0
+			m.autoScroll = m.viewport.YOffset() == 0
 		}
 		return m, cmd
 	}
 
 	if m.ready {
 		m.viewport, cmd = m.viewport.Update(msg)
-		m.autoScroll = m.viewport.YOffset == 0
+		m.autoScroll = m.viewport.YOffset() == 0
 	}
 	return m, cmd
 }
 
-// resize recomputes the feed viewport dimensions for a new terminal size,
-// creating the viewport on first sizing.
 func (m FeedModel) resize(msg tea.WindowSizeMsg) FeedModel {
 	m.width = msg.Width
 	m.height = msg.Height
-	// Layout: tabBar(3) + feedPanel(top+bottom border = 2) + statsPanel(3) + helpBar(1) = 9 lines of chrome
+	// Why: Tab bar (3), feed panel borders (2), stats panel (3) and help bar (1) take 9 rows.
 	contentHeight := m.height - 9
 	if contentHeight < 1 {
 		contentHeight = 1
 	}
 	contentWidth := m.feedContentWidth()
 	if !m.ready {
-		m.viewport = viewport.New(contentWidth, contentHeight)
+		m.viewport = viewport.New(viewport.WithWidth(contentWidth), viewport.WithHeight(contentHeight))
 		m.viewport.MouseWheelEnabled = true
+		// Why: Bubbles viewports pan wide lines on h, l, Left and Right by default; this view never pans.
+		m.viewport.SetHorizontalStep(0)
 		m.ready = true
 	} else {
-		m.viewport.Width = contentWidth
-		m.viewport.Height = contentHeight
+		m.viewport.SetWidth(contentWidth)
+		m.viewport.SetHeight(contentHeight)
 	}
 	m.viewport.SetContent(m.renderHits())
 	return m
 }
 
-// addHit incorporates a new hit into the feed, filtering low-scored noise,
-// updating keyword counts, and refreshing the viewport unless paused.
 func (m FeedModel) addHit(hit domain.Hit) FeedModel {
-	// Filter LOW-scored hits from the feed — they're heuristic-only noise.
+	// Why: Scores under 4 are heuristic-only noise, so such hits are counted, not listed.
 	if hit.Score < 4 {
 		m.lowCount++
 		return m
@@ -172,11 +175,14 @@ func (m FeedModel) View() string {
 	)
 }
 
-// feedContentWidth returns the width available for the viewport content inside the feed panel.
+// Why: The sidebar depends on the width alone, because the viewport is sized only on resize and must match the panel drawn.
+func (m FeedModel) hasSidebar() bool {
+	return m.width >= keywordSidebarMin
+}
+
 func (m FeedModel) feedContentWidth() int {
-	// Subtract 2 for the panel's left+right border chars.
 	w := m.width - 2
-	if m.width >= keywordSidebarMin && len(m.topKeywords) > 0 {
+	if m.hasSidebar() {
 		w -= sidebarPanelWidth
 	}
 	if w < 20 {
@@ -185,15 +191,28 @@ func (m FeedModel) feedContentWidth() int {
 	return w
 }
 
-// renderFeedPanel renders the feed viewport wrapped in a titled panel,
-// with an optional sidebar panel at 120+ columns.
+// Does:  Decides the columns a feed line shows, and gives DOMAIN every cell the others leave in the panel.
+func (m FeedModel) feedColumns() (domWidth int, showKeywords, showIssuer bool) {
+	showKeywords = m.width >= 80
+	showIssuer = m.width >= 100
+	used := feedLeadWidth
+	if showKeywords {
+		used += 1 + feedKeywordWidth
+	}
+	if showIssuer {
+		used += 1 + feedIssuerWidth
+	}
+	return max(1, m.feedContentWidth()-used), showKeywords, showIssuer
+}
+
+const feedTitle = "Live Feed ── every certificate name that scored, as it is issued ── open one from Explorer"
+
 func (m FeedModel) renderFeedPanel() string {
 	feedContent := m.viewport.View()
-	hasSidebar := m.width >= keywordSidebarMin && len(m.topKeywords) > 0
 
-	if hasSidebar {
+	if m.hasSidebar() {
 		feedPanelWidth := m.width - sidebarPanelWidth
-		feedBox := renderTitledPanel("Live Feed", feedContent, feedPanelWidth)
+		feedBox := renderTitledPanel(feedTitle, feedContent, feedPanelWidth)
 
 		sidebarContent := m.renderSidebarContent()
 		sidebarBox := renderTitledPanel("Top Keywords", sidebarContent, sidebarPanelWidth)
@@ -201,10 +220,9 @@ func (m FeedModel) renderFeedPanel() string {
 		return lipgloss.JoinHorizontal(lipgloss.Top, feedBox, sidebarBox)
 	}
 
-	return renderTitledPanel("Live Feed", feedContent, m.width)
+	return renderTitledPanel(feedTitle, feedContent, m.width)
 }
 
-// renderStatsPanel renders the stats bar wrapped in a titled panel.
 func (m FeedModel) renderStatsPanel() string {
 	scanned := StyleHelpDesc.Render("Scanned ") + lipgloss.NewStyle().Foreground(colorLowSeverity).Render(formatNumber(m.stats.CertsScanned))
 	hits := StyleHelpDesc.Render("  Hits ") + lipgloss.NewStyle().Foreground(colorMedSeverity).Render(strconv.FormatInt(m.stats.HitsFound, 10))
@@ -233,7 +251,7 @@ func (m FeedModel) renderHelpBar() string {
 	sep := StyleHelpDesc.Render("  ")
 	help := StyleHelpKey.Render("Tab") + StyleHelpDesc.Render("=views") + sep +
 		StyleHelpKey.Render("p") + StyleHelpDesc.Render("=pause") + sep +
-		StyleHelpKey.Render("j/k") + StyleHelpDesc.Render("=scroll") + sep +
+		StyleHelpKey.Render("↑/↓") + StyleHelpDesc.Render("=scroll") + sep +
 		StyleHelpKey.Render("?") + StyleHelpDesc.Render("=help") + sep +
 		StyleHelpKey.Render("q") + StyleHelpDesc.Render("=quit")
 	return " " + help
@@ -259,22 +277,18 @@ func (m FeedModel) renderHits() string {
 
 func (m FeedModel) renderHeaderLine() string {
 	headerStyle := StyleHelpDesc
-
-	domWidth := 35
-	if m.width >= 100 {
-		domWidth = 38
-	}
+	domWidth, showKeywords, showIssuer := m.feedColumns()
 
 	line := " " + headerStyle.Render(fmt.Sprintf("%-8s", "TIME")) +
 		" " + headerStyle.Render(fmt.Sprintf(" %-4s", "SEV")) +
 		" " + headerStyle.Render(fmt.Sprintf("%2s", "SC")) +
 		" " + headerStyle.Render(fmt.Sprintf("%-*s", domWidth, "DOMAIN"))
 
-	if m.width >= 80 {
-		line += " " + headerStyle.Render(fmt.Sprintf("%-22s", "KEYWORDS"))
+	if showKeywords {
+		line += " " + headerStyle.Render(fmt.Sprintf("%-*s", feedKeywordWidth, "KEYWORDS"))
 	}
-	if m.width >= 100 {
-		line += " " + headerStyle.Render(fmt.Sprintf("%-15s", "ISSUER"))
+	if showIssuer {
+		line += " " + headerStyle.Render(fmt.Sprintf("%-*s", feedIssuerWidth, "ISSUER"))
 	}
 
 	return line
@@ -286,15 +300,11 @@ func (m FeedModel) renderHitLine(hit domain.Hit) string {
 	sev := string(hit.Severity)
 	sevStyle := SeverityStyle(sev)
 
-	// Pad plain text to fixed widths BEFORE applying ANSI styles.
+	// Why: fmt pads by character count, so padding comes before the style adds escape codes.
 	sevTag := sevStyle.Render(fmt.Sprintf(" %-4s", sev))
 	score := sevStyle.Render(fmt.Sprintf("%2d", hit.Score))
 
-	domWidth := 35
-	if m.width >= 100 {
-		domWidth = 38
-	}
-
+	domWidth, showKeywords, showIssuer := m.feedColumns()
 	domainStr := truncate(hit.Domain, domWidth)
 	paddedDomain := fmt.Sprintf("%-*s", domWidth, domainStr)
 	domainRendered := sevStyle.Render(paddedDomain)
@@ -304,29 +314,25 @@ func (m FeedModel) renderHitLine(hit domain.Hit) string {
 
 	line := " " + ts + " " + sevTag + " " + score + " " + domainRendered
 
-	if m.width >= 80 {
+	if showKeywords {
 		kw := strings.Join(hit.Keywords, ",")
 		if kw == "" {
-			kw = "—"
+			kw = "-"
 		}
-		kwWidth := 22
-		kw = truncate(kw, kwWidth)
-		kwRendered := fmt.Sprintf("%-*s", kwWidth, kw)
-		line += " " + kwRendered
+		line += " " + fmt.Sprintf("%-*s", feedKeywordWidth, truncate(kw, feedKeywordWidth))
 	}
 
-	if m.width >= 100 {
-		issuerWidth := 15
-		issuer := truncate(hit.IssuerCN, issuerWidth)
-		issuerRendered := fmt.Sprintf("%-*s", issuerWidth, issuer)
-		line += " " + issuerRendered
+	if showIssuer {
+		line += " " + fmt.Sprintf("%-*s", feedIssuerWidth, truncate(hit.IssuerCN, feedIssuerWidth))
 	}
 
 	return line
 }
 
-// renderSidebarContent renders the keyword list content (without panel wrapping).
 func (m FeedModel) renderSidebarContent() string {
+	if len(m.topKeywords) == 0 {
+		return StyleHelpDesc.Render(" waiting for hits")
+	}
 	var b strings.Builder
 	for i, kw := range m.topKeywords {
 		if i >= topKeywordsCount {
@@ -341,14 +347,12 @@ func (m FeedModel) renderSidebarContent() string {
 	return b.String()
 }
 
-// tickDiscards returns a command that fires a discard tick after 500ms.
 func tickDiscards() tea.Cmd {
 	return tea.Tick(500*time.Millisecond, func(t time.Time) tea.Msg {
 		return discardTickMsg(t)
 	})
 }
 
-// prependHit adds a hit to the front of the slice, maintaining the max capacity.
 func prependHit(hits []domain.Hit, hit domain.Hit, maxSize int) []domain.Hit {
 	hits = append([]domain.Hit{hit}, hits...)
 	if len(hits) > maxSize {
@@ -357,7 +361,6 @@ func prependHit(hits []domain.Hit, hit domain.Hit, maxSize int) []domain.Hit {
 	return hits
 }
 
-// updateKeywordCounts updates the running keyword frequency counts.
 func updateKeywordCounts(counts []domain.KeywordCount, keywords []string) []domain.KeywordCount {
 	freq := make(map[string]int, len(counts))
 	for _, kc := range counts {

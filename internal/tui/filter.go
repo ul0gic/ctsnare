@@ -1,19 +1,24 @@
+// Does:  Collects filter fields in an overlay and turns them into the explorer's query filter.
+// Holds: Apply emits a filter only when every field is valid; otherwise the overlay stays open with the error.
+
 package tui
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
 const (
-	filterFieldKeyword = iota
+	filterFieldType = iota
+	filterFieldKeyword
 	filterFieldScoreMin
 	filterFieldSeverity
 	filterFieldTimeRange
@@ -31,30 +36,36 @@ var (
 	liveOnlyOptions   = []string{"", "yes"}
 )
 
-// FilterAppliedMsg is sent when the user applies filter settings.
 type FilterAppliedMsg struct {
 	Filter domain.QueryFilter
 }
 
-// FilterCancelledMsg is sent when the user cancels the filter overlay.
 type FilterCancelledMsg struct{}
 
-// FilterModel provides an input overlay for building query filters.
 type FilterModel struct {
-	inputs        []textinput.Model
-	activeField   int
+	inputs      []textinput.Model
+	activeField int
+	// Does:  Lists the categories the type field cycles through, in the type bar's order, empty first for all.
+	typeOptions   []string
+	typeIdx       int
 	severityIdx   int
 	timeRangeIdx  int
 	bookmarkedIdx int
 	liveOnlyIdx   int
 	width         int
 	height        int
-	errMsg        string // inline validation error shown on a rejected apply
+	errMsg        string
 }
 
-// NewFilterModel creates a new filter input overlay.
-func NewFilterModel() FilterModel {
+func NewFilterModel(typeOptions []string, category string) FilterModel {
 	inputs := make([]textinput.Model, filterFieldCount)
+
+	scamType := textinput.New()
+	scamType.Placeholder = "all (◄/► to cycle)"
+	scamType.Prompt = "Scam type:  "
+	scamType.CharLimit = longest(typeOptions)
+	scamType.SetValue(category)
+	inputs[filterFieldType] = scamType
 
 	keyword := textinput.New()
 	keyword.Placeholder = "keyword filter"
@@ -104,12 +115,32 @@ func NewFilterModel() FilterModel {
 	liveOnly.CharLimit = 3
 	inputs[filterFieldLiveOnly] = liveOnly
 
+	// Why: The default input styles colour prompt, idle text and cursor; the form keeps terminal colours.
+	styles := textinput.DefaultDarkStyles()
+	styles.Focused.Prompt = lipgloss.NewStyle()
+	styles.Blurred.Prompt = lipgloss.NewStyle()
+	styles.Blurred.Text = lipgloss.NewStyle()
+	styles.Cursor.Color = lipgloss.NoColor{}
+	for i := range inputs {
+		inputs[i].SetStyles(styles)
+	}
+
 	inputs[filterFieldKeyword].Focus()
 
 	return FilterModel{
 		inputs:      inputs,
 		activeField: filterFieldKeyword,
+		typeOptions: typeOptions,
+		typeIdx:     max(0, slices.Index(typeOptions, category)),
 	}
+}
+
+func longest(options []string) int {
+	n := 0
+	for _, o := range options {
+		n = max(n, len(o))
+	}
+	return n
 }
 
 func (m FilterModel) Init() tea.Cmd {
@@ -123,7 +154,7 @@ func (m FilterModel) Update(msg tea.Msg) (FilterModel, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if handled, model, cmd := m.handleKey(msg); handled {
 			return model, cmd
 		}
@@ -134,9 +165,7 @@ func (m FilterModel) Update(msg tea.Msg) (FilterModel, tea.Cmd) {
 	return m, cmd
 }
 
-// handleKey processes the filter overlay's key bindings. It returns
-// handled=false when the key should fall through to the active text input.
-func (m FilterModel) handleKey(msg tea.KeyMsg) (handled bool, model FilterModel, cmd tea.Cmd) {
+func (m FilterModel) handleKey(msg tea.KeyPressMsg) (handled bool, model FilterModel, cmd tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		return true, m, func() tea.Msg { return FilterCancelledMsg{} }
@@ -158,6 +187,7 @@ func (m FilterModel) handleKey(msg tea.KeyMsg) (handled bool, model FilterModel,
 		for i := range m.inputs {
 			m.inputs[i].Reset()
 		}
+		m.typeIdx = 0
 		m.severityIdx = 0
 		m.timeRangeIdx = 0
 		m.bookmarkedIdx = 0
@@ -172,8 +202,6 @@ func (m FilterModel) handleKey(msg tea.KeyMsg) (handled bool, model FilterModel,
 	return false, m, nil
 }
 
-// applyFilter validates the current inputs and either emits FilterAppliedMsg or
-// keeps the overlay open with an inline error message.
 func (m FilterModel) applyFilter() (handled bool, model FilterModel, cmd tea.Cmd) {
 	f, err := m.buildFilter()
 	if err != nil {
@@ -184,8 +212,6 @@ func (m FilterModel) applyFilter() (handled bool, model FilterModel, cmd tea.Cmd
 	return true, m, func() tea.Msg { return FilterAppliedMsg{Filter: f} }
 }
 
-// handleOptionCycle advances the focused option field (severity, time range,
-// bookmarked, live-only) on left/right/h/l, returning true when it cycled one.
 func (m *FilterModel) handleOptionCycle(key string) bool {
 	var delta int
 	switch key {
@@ -198,6 +224,9 @@ func (m *FilterModel) handleOptionCycle(key string) bool {
 	}
 
 	switch m.activeField {
+	case filterFieldType:
+		m.typeIdx = wrapIndex(m.typeIdx, delta, len(m.typeOptions))
+		m.inputs[filterFieldType].SetValue(m.typeOptions[m.typeIdx])
 	case filterFieldSeverity:
 		m.severityIdx = wrapIndex(m.severityIdx, delta, len(severityOptions))
 		m.inputs[filterFieldSeverity].SetValue(severityOptions[m.severityIdx])
@@ -216,7 +245,6 @@ func (m *FilterModel) handleOptionCycle(key string) bool {
 	return true
 }
 
-// wrapIndex advances idx by delta within [0, n), wrapping around either end.
 func wrapIndex(idx, delta, n int) int {
 	return (idx + delta + n) % n
 }
@@ -250,12 +278,10 @@ func (m FilterModel) View() string {
 	return lipgloss.Place(
 		m.width, m.height,
 		lipgloss.Center, lipgloss.Center,
-		StyleBorder.Width(panelWidth).Padding(1, 2).Render(content),
+		StyleBorder.Width(panelWidth+2).Padding(1, 2).Render(content),
 	)
 }
 
-// buildFilter translates the overlay inputs into a QueryFilter, returning an
-// error for the first invalid field rather than a filter that matches nothing.
 func (m FilterModel) buildFilter() (domain.QueryFilter, error) {
 	var f domain.QueryFilter
 
@@ -263,6 +289,9 @@ func (m FilterModel) buildFilter() (domain.QueryFilter, error) {
 	f.Session = m.inputs[filterFieldSession].Value()
 	f.TLD = m.inputs[filterFieldTLD].Value()
 
+	if err := m.applyType(&f); err != nil {
+		return domain.QueryFilter{}, err
+	}
 	if err := m.applyScoreMin(&f); err != nil {
 		return domain.QueryFilter{}, err
 	}
@@ -278,7 +307,18 @@ func (m FilterModel) buildFilter() (domain.QueryFilter, error) {
 	return f, nil
 }
 
-// applyScoreMin parses and validates the min-score field.
+func (m FilterModel) applyType(f *domain.QueryFilter) error {
+	v := strings.TrimSpace(m.inputs[filterFieldType].Value())
+	if v == "" {
+		return nil
+	}
+	if !slices.Contains(m.typeOptions, v) {
+		return fmt.Errorf("scam type must be one of the types the type bar lists, got %q", v)
+	}
+	f.Category = v
+	return nil
+}
+
 func (m FilterModel) applyScoreMin(f *domain.QueryFilter) error {
 	v := strings.TrimSpace(m.inputs[filterFieldScoreMin].Value())
 	if v == "" {
@@ -292,7 +332,6 @@ func (m FilterModel) applyScoreMin(f *domain.QueryFilter) error {
 	return nil
 }
 
-// applySeverity validates the severity field against the allowed values.
 func (m FilterModel) applySeverity(f *domain.QueryFilter) error {
 	v := strings.TrimSpace(m.inputs[filterFieldSeverity].Value())
 	if v == "" {
@@ -307,7 +346,6 @@ func (m FilterModel) applySeverity(f *domain.QueryFilter) error {
 	return fmt.Errorf("severity must be HIGH, MED, or LOW, got %q", v)
 }
 
-// applyTimeRange validates the time-range field against the allowed values.
 func (m FilterModel) applyTimeRange(f *domain.QueryFilter) error {
 	v := strings.TrimSpace(m.inputs[filterFieldTimeRange].Value())
 	if v == "" {
@@ -321,7 +359,6 @@ func (m FilterModel) applyTimeRange(f *domain.QueryFilter) error {
 	return nil
 }
 
-// applyBookmarked maps the tri-state bookmarked field onto the filter.
 func (m FilterModel) applyBookmarked(f *domain.QueryFilter) {
 	switch m.inputs[filterFieldBookmarked].Value() {
 	case "yes":
@@ -333,11 +370,20 @@ func (m FilterModel) applyBookmarked(f *domain.QueryFilter) {
 	}
 }
 
-// applyLiveOnly maps the live-only field onto the filter.
 func (m FilterModel) applyLiveOnly(f *domain.QueryFilter) {
 	if m.inputs[filterFieldLiveOnly].Value() == "yes" {
 		f.LiveOnly = true
 	}
+}
+
+// Does:  Names a time range by its option, the inverse of parseTimeRange, or as a duration when no option matches.
+func formatTimeRange(d time.Duration) string {
+	for _, opt := range timeRangeOptions {
+		if opt != "" && parseTimeRange(opt) == d {
+			return opt
+		}
+	}
+	return d.String()
 }
 
 func parseTimeRange(s string) time.Duration {

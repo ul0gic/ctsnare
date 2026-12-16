@@ -1,3 +1,6 @@
+// Does:  Defines the db commands (stats, clear, export, path) and opens the database for commands that only read or clear it.
+// Holds: openDB never creates a database: a missing file is an error naming its path.
+
 package cmd
 
 import (
@@ -46,7 +49,9 @@ var dbClearCmd = &cobra.Command{
 	Long: `Delete hits from the database.
 
 Requires --confirm to prevent accidental deletion. Without --session,
-all hits are removed. With --session, only hits from that session are removed.
+all hits are removed and the saved page store is emptied. With --session,
+only hits from that session are removed and saved pages stay ('ctsnare page
+prune' removes pages by age).
 
 Examples:
   ctsnare db clear --confirm
@@ -70,7 +75,7 @@ If --output is not specified, output is written to stdout.
 Examples:
   ctsnare db export
   ctsnare db export --format csv --output hits.csv
-  ctsnare db export --format jsonl | jq '.domain'`,
+  ctsnare db export --format jsonl | jq '.Domain'`,
 	RunE: runDBExport,
 }
 
@@ -95,16 +100,18 @@ func init() {
 	rootCmd.AddCommand(dbCmd)
 }
 
-// openDB loads config and opens the database, returning a cleanup function.
 func openDB() (*storage.DB, error) {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := loadConfig()
 	if err != nil {
 		return nil, fmt.Errorf("loading config: %w", err)
 	}
 	config.MergeFlags(cfg, dbPath, 0, 0, 0, 0)
+	return openStore(cfg)
+}
 
+func openStore(cfg *config.Config) (*storage.DB, error) {
 	if _, statErr := os.Stat(cfg.DBPath); os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("database not found at %s — run 'ctsnare watch' first to start collecting hits", cfg.DBPath)
+		return nil, fmt.Errorf("database not found at %s: run 'ctsnare watch' first to start collecting hits", cfg.DBPath)
 	}
 
 	store, err := storage.NewDB(cfg.DBPath)
@@ -114,15 +121,13 @@ func openDB() (*storage.DB, error) {
 	return store, nil
 }
 
-// closeStore closes the handle, logging a close error at debug level — not
-// actionable for a read-only command, but not silently discarded either.
+// Why: A close error at exit is not actionable, so it is logged at debug level rather than returned.
 func closeStore(store *storage.DB) {
 	if err := store.Close(); err != nil {
 		slog.Debug("closing database", "error", err)
 	}
 }
 
-// runDBStats displays aggregate statistics about stored hits.
 func runDBStats(_ *cobra.Command, _ []string) error {
 	store, err := openDB()
 	if err != nil {
@@ -138,36 +143,59 @@ func runDBStats(_ *cobra.Command, _ []string) error {
 	return FormatStats(stats, os.Stdout)
 }
 
-// runDBClear deletes hits from the database.
 func runDBClear(_ *cobra.Command, _ []string) error {
 	if !dbClearConfirm {
 		return errors.New("use --confirm to confirm deletion")
 	}
 
-	store, err := openDB()
+	cfg, err := loadMergedConfig()
+	if err != nil {
+		return err
+	}
+	store, err := openStore(cfg)
 	if err != nil {
 		return err
 	}
 	defer closeStore(store)
 
 	ctx := context.Background()
+	_, statErr := os.Lstat(pageDir(cfg))
+	pagesExist := statErr == nil
 
 	if dbClearSession != "" {
-		if err := store.ClearSession(ctx, dbClearSession); err != nil {
+		if err = store.ClearSession(ctx, dbClearSession); err != nil {
 			return fmt.Errorf("clearing session %q: %w", dbClearSession, err)
 		}
 		fmt.Fprintf(os.Stderr, "Cleared all hits for session %q.\n", dbClearSession)
+		if pagesExist {
+			fmt.Fprintln(os.Stderr, "saved pages of deleted hits may remain; ctsnare page prune removes pages by age")
+		}
 		return nil
 	}
 
-	if err := store.ClearAll(ctx); err != nil {
+	if err = store.ClearAll(ctx); err != nil {
 		return fmt.Errorf("clearing database: %w", err)
 	}
 	fmt.Fprintln(os.Stderr, "All hits cleared from database.")
+	if !pagesExist {
+		return nil
+	}
+	return clearPages(cfg)
+}
+
+func clearPages(cfg *config.Config) error {
+	ps, err := openPageStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer closePageStore(ps)
+	if err := ps.RemoveAll(); err != nil {
+		return fmt.Errorf("emptying page store %s: %w", pageDir(cfg), err)
+	}
+	fmt.Fprintln(os.Stderr, "All saved pages removed.")
 	return nil
 }
 
-// runDBExport exports hits to JSONL or CSV.
 func runDBExport(_ *cobra.Command, _ []string) error {
 	store, err := openDB()
 	if err != nil {
@@ -206,9 +234,8 @@ func runDBExport(_ *cobra.Command, _ []string) error {
 	return nil
 }
 
-// runDBPath prints the configured database file path.
 func runDBPath(_ *cobra.Command, _ []string) error {
-	cfg, err := config.Load(cfgFile)
+	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}

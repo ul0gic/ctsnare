@@ -1,22 +1,23 @@
+// Does:  Defines the watch command: reads its flags into the config, prints the startup notices, and runs the pipeline headless or under the TUI.
+// Holds: Every notice reaches stderr before the first poll, and the alert totals are printed only after the pipeline has stopped.
+
 package cmd
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
 	"github.com/ul0gic/ctsnare/internal/config"
-	"github.com/ul0gic/ctsnare/internal/domain"
 	"github.com/ul0gic/ctsnare/internal/domainutil"
-	"github.com/ul0gic/ctsnare/internal/enrichment"
+	"github.com/ul0gic/ctsnare/internal/pipeline"
 	"github.com/ul0gic/ctsnare/internal/poller"
-	"github.com/ul0gic/ctsnare/internal/profile"
-	"github.com/ul0gic/ctsnare/internal/scoring"
 	"github.com/ul0gic/ctsnare/internal/storage"
 	"github.com/ul0gic/ctsnare/internal/tui"
 )
@@ -30,6 +31,12 @@ var (
 	watchBacktrack    int64
 	watchMinScore     int
 	watchDomains      []string
+	watchNoEnrich     bool
+	watchFingerprint  bool
+	watchReprobe      bool
+	watchContact      string
+	watchPages        bool
+	watchCloakCheck   bool
 )
 
 var watchCmd = &cobra.Command{
@@ -37,8 +44,14 @@ var watchCmd = &cobra.Command{
 	Short: "Start live CT log monitoring",
 	Long: `Start monitoring Certificate Transparency logs in real-time.
 
-Polls public CT logs, scores new certificates against the selected
-keyword profile, and stores hits in the local database.
+Reads the logs of the signed CT log list ([logs] operators chooses which),
+or the [[ct_logs]] entries of the config file when there are any. Scores new
+certificates against the selected keyword profile, stores hits in the local
+database, and resumes each log where the last run on this database stopped.
+
+Each new stored hit is probed (DNS, hosting, HTTP liveness) unless
+--no-enrich is given. Bursts of related names are grouped into campaigns
+every minute, and alerts go to the sinks of [alerts] when any is configured.
 
 By default, starts the interactive TUI dashboard. Use --headless
 for non-interactive mode (polling and storage only, suitable for
@@ -52,8 +65,11 @@ issuance at startup.
 
 Examples:
   ctsnare watch
-  ctsnare watch --profile crypto --session morning-run
+  ctsnare watch --profile delivery --session morning-run
   ctsnare watch --headless --poll-interval 10s
+  ctsnare watch --headless --no-enrich
+  ctsnare watch --fingerprint --reprobe
+  ctsnare watch --pages --cloak-check
   ctsnare watch --backtrack 1000
   ctsnare watch --domain openai.com --domain anthropic.com --session brands
   ctsnare watch --domain openai.com --backtrack 50000 --session openai`,
@@ -61,32 +77,33 @@ Examples:
 }
 
 func init() {
-	watchCmd.Flags().StringVar(&watchProfile, "profile", "all", `keyword profile to use for scoring (built-ins: "crypto", "phishing", "all")`)
+	watchCmd.Flags().StringVar(&watchProfile, "profile", "all", "keyword profile to use for scoring (built-ins: "+builtinProfileList()+")")
 	watchCmd.Flags().StringVar(&watchSession, "session", "", "optional tag to group hits from this run (queryable later with --session)")
-	watchCmd.Flags().BoolVar(&watchHeadless, "headless", false, "run without TUI — poll and store only (for servers and background use)")
+	watchCmd.Flags().BoolVar(&watchHeadless, "headless", false, "run without the TUI: poll and store only (for servers and background use)")
 	watchCmd.Flags().IntVar(&watchBatchSize, "batch-size", 0, "number of CT log entries to fetch per poll (default: 256 from config)")
 	watchCmd.Flags().DurationVar(&watchPollInterval, "poll-interval", 0, "wait time between polls per log (default: 5s from config)")
-	watchCmd.Flags().Int64Var(&watchBacktrack, "backtrack", 0, "start N entries behind the current log tip for immediate results (default: 0, start at tip)")
-	watchCmd.Flags().IntVar(&watchMinScore, "min-score", 0, "minimum score to store a hit (default: 0, store all scored hits)")
+	watchCmd.Flags().Int64Var(&watchBacktrack, "backtrack", 0, "start N entries behind the current log tip, instead of where the last run stopped (default: 0)")
+	watchCmd.Flags().IntVar(&watchMinScore, "min-score", 0, fmt.Sprintf("minimum score to store a hit (default: 0, which stores scores of %d and up; the live feed shows every name scoring above 0)", poller.DefaultMinScore))
 	watchCmd.Flags().StringArrayVar(&watchDomains, "domain", nil, "track an exact apex + all its subdomains, storing every matching cert (repeatable; enables tracker mode, ignores --min-score)")
+	watchCmd.Flags().BoolVar(&watchNoEnrich, "no-enrich", false, "make no DNS query or connection for any hit's name ([enrichment] disabled)")
+	watchCmd.Flags().BoolVar(&watchFingerprint, "fingerprint", false, "read the page title and favicon hash of each live hit ([enrichment] fingerprint)")
+	watchCmd.Flags().BoolVar(&watchReprobe, "reprobe", false, "re-check dark campaign members until they answer ([enrichment] reprobe)")
+	watchCmd.Flags().BoolVar(&watchPages, "pages", false, "save each live hit's page and keep what it holds as facts ([enrichment] pages)")
+	watchCmd.Flags().BoolVar(&watchCloakCheck, "cloak-check", false, "read each live hit's page as a browser too and compare it with the tool's read ([enrichment] cloak_check)")
+	watchCmd.Flags().StringVar(&watchContact, "contact", "", "contact text added to the User-Agent of log reads only, such as an email address ([logs] contact)")
 
 	rootCmd.AddCommand(watchCmd)
 }
 
-// runWatch wires config, storage, scoring, profiles, and pollers, then
-// launches either the TUI dashboard or headless polling loop.
-func runWatch(_ *cobra.Command, _ []string) error {
-	cfg, err := config.Load(cfgFile)
+func runWatch(cmd *cobra.Command, _ []string) error {
+	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
 	config.MergeFlags(cfg, dbPath, watchBatchSize, watchPollInterval, watchBacktrack, watchMinScore)
-
-	slog.Info("config loaded",
-		"db_path", cfg.DBPath,
-		"batch_size", cfg.BatchSize,
-		"poll_interval", cfg.PollInterval,
-		"ct_logs", len(cfg.CTLogs))
+	if err = applyWatchFlags(cmd, cfg); err != nil {
+		return err
+	}
 
 	store, err := storage.NewDB(cfg.DBPath)
 	if err != nil {
@@ -94,30 +111,11 @@ func runWatch(_ *cobra.Command, _ []string) error {
 	}
 	defer closeStore(store)
 
-	burnerTLDs, cheapTLDs := config.ResolveTLDTiers(cfg.TLDTiers)
-	scorer := scoring.NewEngine(scoring.Config{
-		BurnerTLDs:       burnerTLDs,
-		CheapTLDs:        cheapTLDs,
-		WatchPlatforms:   profile.WatchPlatformSuffixes,
-		CategoryKeywords: profile.CategoryKeywords(),
-	})
-
-	profileMgr := profile.NewManager(cfg.CustomProfiles)
-	prof, err := profileMgr.LoadProfile(watchProfile)
+	prof, err := loadProfile(cfg, watchProfile)
 	if err != nil {
 		return fmt.Errorf("loading profile: %w", err)
 	}
 
-	// The merged globals+overrides list replaces the profile's default suffixes.
-	prof.SkipSuffixes = config.MergeSkipSuffixes(profile.GlobalSkipSuffixes, cfg.SkipOverrides)
-
-	slog.Info("profile loaded",
-		"name", prof.Name,
-		"keywords", len(prof.Keywords),
-		"effective_skip_suffixes", len(prof.SkipSuffixes))
-
-	// Normalize any --domain targets. When non-empty, pollers run in
-	// tracker mode and store every matching cert regardless of score.
 	trackDomains := domainutil.NormalizeTrackTargets(watchDomains)
 	if len(trackDomains) > 0 {
 		slog.Info("domain-tracker mode enabled",
@@ -125,150 +123,96 @@ func runWatch(_ *cobra.Command, _ []string) error {
 			"note", "--min-score and keyword gating ignored; storing all matching certs")
 	}
 
-	hitChan := make(chan domain.Hit, 256)
-	pollerStatsChan := make(chan poller.PollStats, 64)
-
-	pollerMgr := poller.NewManager(cfg, scorer, store, prof, cfg.Backtrack, cfg.MinScore, watchSession, trackDomains)
-
-	// Discard channel streams zero-scored domain names for the TUI activity feed.
-	discardChan := make(chan string, 256)
-
-	if watchHeadless {
-		return runHeadless(store, pollerMgr, hitChan, pollerStatsChan, discardChan)
-	}
-	return runTUI(store, pollerMgr, hitChan, pollerStatsChan, discardChan, prof.Name)
-}
-
-// runHeadless starts pollers and enrichment without a TUI, blocking until SIGINT/SIGTERM.
-func runHeadless(
-	store *storage.DB,
-	pollerMgr *poller.Manager,
-	hitChan chan domain.Hit,
-	statsChan chan poller.PollStats,
-	discardChan chan string,
-) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	slog.Info("starting headless mode")
-
-	if err := pollerMgr.Start(ctx, hitChan, statsChan, discardChan); err != nil {
-		return fmt.Errorf("starting pollers: %w", err)
+	pipe, err := pipeline.New(ctx, pipeline.Settings{
+		Config:       cfg,
+		Store:        store,
+		Scorer:       buildScorer(cfg),
+		Profile:      prof,
+		Version:      resolveVersion(),
+		Session:      watchSession,
+		TrackDomains: trackDomains,
+	}, !watchHeadless)
+	if err != nil {
+		return err
+	}
+	for _, notice := range pipe.Notices() {
+		fmt.Fprintln(os.Stderr, notice)
 	}
 
-	enrichResultChan := make(chan enrichment.EnrichResult, 256)
-	enricher := enrichment.NewEnricher(store, enrichResultChan)
-	go func() {
-		if err := enricher.Run(ctx); err != nil {
-			slog.Debug("enrichment pipeline stopped", "error", err)
-		}
-	}()
+	if watchHeadless {
+		err = runHeadless(ctx, pipe)
+	} else {
+		err = runTUI(ctx, store, pipe, prof.Name)
+	}
+	if stats, ok := pipe.AlertStats(); ok {
+		fmt.Fprintf(os.Stderr, "alerts: sent %d, failed %d, dropped %d\n", stats.Sent, stats.Failed, stats.Dropped)
+	}
+	return err
+}
 
-	go func() {
-		for hit := range hitChan {
-			enricher.Enqueue(hit.Domain)
+// Does:  Applies the watch flags that override config keys; a --contact value meets the same validation as the key.
+func applyWatchFlags(cmd *cobra.Command, cfg *config.Config) error {
+	if watchNoEnrich {
+		cfg.Enrichment.Disabled = true
+	}
+	if watchFingerprint {
+		cfg.Enrichment.Fingerprint = true
+	}
+	if watchReprobe {
+		cfg.Enrichment.Reprobe = true
+	}
+	if watchPages {
+		cfg.Enrichment.Pages = true
+	}
+	if watchCloakCheck {
+		cfg.Enrichment.CloakCheck = true
+	}
+	if cmd.Flags().Changed("contact") {
+		cfg.Logs.Contact = watchContact
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("--contact: %w", err)
 		}
-	}()
-	// Drain stats, enrichment result, and discard channels so pollers never block.
-	go func() {
-		for range statsChan {
-		}
-	}()
-	go func() {
-		for range enrichResultChan {
-		}
-	}()
-	go func() {
-		for range discardChan {
-		}
-	}()
+	}
+	return nil
+}
 
+func runHeadless(ctx context.Context, pipe *pipeline.Pipeline) error {
+	slog.Info("starting headless mode")
+	if err := pipe.Start(ctx); err != nil {
+		return err
+	}
 	<-ctx.Done()
-	slog.Info("shutdown signal received, stopping pollers")
-
-	pollerMgr.Stop()
-	close(hitChan)
-	close(statsChan)
-	close(discardChan)
-
+	slog.Info("shutdown signal received, stopping pipeline")
+	pipe.Stop(ctx)
 	slog.Info("headless mode shutdown complete")
 	return nil
 }
 
-// runTUI starts pollers, the enrichment pipeline, and the Bubble Tea TUI dashboard.
-func runTUI(
-	store *storage.DB,
-	pollerMgr *poller.Manager,
-	hitChan chan domain.Hit,
-	pollerStatsChan chan poller.PollStats,
-	discardChan chan string,
-	profileName string,
-) error {
-	ctx, cancel := context.WithCancel(context.Background())
+func runTUI(ctx context.Context, store *storage.DB, pipe *pipeline.Pipeline, profileName string) error {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	// The poller emits per-log stats; the TUI expects them aggregated.
-	tuiStatsChan := make(chan tui.PollStats, 64)
-	go bridgePollerStats(ctx, pollerStatsChan, tuiStatsChan)
-
-	if err := pollerMgr.Start(ctx, hitChan, pollerStatsChan, discardChan); err != nil {
-		return fmt.Errorf("starting pollers: %w", err)
+	if err := pipe.Start(ctx); err != nil {
+		return err
 	}
 
-	enrichResultChan := make(chan enrichment.EnrichResult, 256)
-	enricher := enrichment.NewEnricher(store, enrichResultChan)
-	go func() {
-		if err := enricher.Run(ctx); err != nil {
-			slog.Debug("enrichment pipeline stopped", "error", err)
-		}
-	}()
+	feeds := pipe.Feeds()
+	tuiStatsChan := make(chan tui.PollStats, 64)
+	go bridgePollerStats(ctx, feeds.Stats, tuiStatsChan)
 
-	tuiHitChan := make(chan domain.Hit, 256)
-	go tapHits(ctx, hitChan, tuiHitChan, enricher)
-
-	app := tui.NewApp(store, tuiHitChan, tuiStatsChan, enrichResultChan, discardChan, profileName)
-	p := tea.NewProgram(app, tea.WithAltScreen(), tea.WithMouseAllMotion())
-
-	if _, err := p.Run(); err != nil {
-		cancel()
-		pollerMgr.Stop()
+	app := tui.NewApp(store, feeds.Hits, tuiStatsChan, feeds.Results, feeds.Discards, profileName)
+	_, err := tea.NewProgram(app).Run()
+	cancel()
+	pipe.Stop(ctx)
+	if err != nil {
 		return fmt.Errorf("running TUI: %w", err)
 	}
-
-	slog.Info("TUI exited, shutting down pollers")
-	cancel()
-	pollerMgr.Stop()
-	close(hitChan)
-	close(pollerStatsChan)
-	close(discardChan)
-
 	slog.Info("watch command shutdown complete")
 	return nil
 }
 
-// tapHits enqueues each hit for enrichment and forwards it to dst, never
-// blocking — a full dst buffer drops the TUI copy. Closes dst on src/ctx done.
-func tapHits(ctx context.Context, src <-chan domain.Hit, dst chan<- domain.Hit, enricher *enrichment.Enricher) {
-	defer close(dst)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case hit, ok := <-src:
-			if !ok {
-				return
-			}
-			enricher.Enqueue(hit.Domain)
-			select {
-			case dst <- hit:
-			default:
-			}
-		}
-	}
-}
-
-// bridgePollerStats recalculates the aggregate tui.PollStats on every per-log
-// update and forwards it on the TUI channel.
 func bridgePollerStats(
 	ctx context.Context,
 	in <-chan poller.PollStats,
@@ -293,14 +237,12 @@ func bridgePollerStats(
 			select {
 			case out <- agg:
 			default:
-				// Don't block if TUI is slow to consume.
 			}
 		}
 	}
 }
 
-// aggregatePollStats sums per-log poller stats into a single tui.PollStats and
-// derives the session-average certs/sec and hits/min rates over elapsed.
+// Does:  Sums per-log stats and derives certs/sec and hits/min as averages over the whole session.
 func aggregatePollStats(perLog map[string]poller.PollStats, elapsed time.Duration) tui.PollStats {
 	var totalCerts, totalHits int64
 	for _, s := range perLog {

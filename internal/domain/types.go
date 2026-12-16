@@ -1,9 +1,10 @@
+// Does:  Defines the stored hit, its severity and the scoring result.
+// Holds: A zero value in any enrichment, certificate-time, campaign, fingerprint or cloak field of Hit means none.
+
 package domain
 
 import "time"
 
-// Severity represents the threat level of a scored domain.
-// Thresholds: HIGH >= 8, MED 5-7, LOW 1-4.
 type Severity string
 
 const (
@@ -14,8 +15,6 @@ const (
 	SeverityLow Severity = "LOW"
 )
 
-// Hit is a scored domain persisted to storage. Every field except Session comes
-// from the certificate and scoring engine; Session comes from the --session flag.
 type Hit struct {
 	Domain string
 
@@ -25,12 +24,10 @@ type Hit struct {
 
 	Keywords []string
 
-	// Which heuristics fired (e.g. "typosquat"), unlike Keywords' matched terms;
-	// makes hits filterable by detection mechanism.
+	// Does:  Names the heuristics that fired, such as typosquat, where Keywords holds the matched terms.
 	Signals []string
 
-	// Strongest-match bucket: "crypto", "phishing", "ai", "hosted-abuse",
-	// "tracker", or empty.
+	// Does:  Holds the bucket of the strongest match, or empty.
 	Category string
 
 	Issuer string
@@ -45,51 +42,51 @@ type Hit struct {
 
 	Profile string
 
-	// Empty means the default (untagged) session.
+	// Does:  Holds the --session tag; empty is the default session.
 	Session string
 
 	CreatedAt time.Time
 
 	UpdatedAt time.Time
 
-	// Enrichment-populated; false by default.
 	IsLive bool
 
-	// Enrichment-populated; nil by default.
 	ResolvedIPs []string
 
-	// Enrichment-populated; empty by default.
 	HostingProvider string
 
-	// Zero when no probe has been performed.
 	HTTPStatus int
 
-	// Zero when no probe has been performed.
 	LiveCheckedAt time.Time
 
 	Bookmarked bool
 
-	// Registrable base domain for grouping subdomains; empty for legacy rows
-	// until the V3 migration backfill runs.
 	BaseDomain string
+
+	CampaignID int64
+
+	CertNotAfter time.Time
+
+	LoggedAt time.Time
+
+	PageTitle string
+
+	FaviconSHA256 string
+
+	// Does:  Holds the signals no later certificate recomputes; on a read Score includes their points, on a write Score excludes them.
+	Held []SignalPoint `json:"held"`
+
+	// Does:  Holds the last time a probe found the hit live; zero when never.
+	LastLiveAt time.Time `json:"last_live_at"`
+
+	// Does:  Holds empty, same or differs, read from the hit's browser page row.
+	Cloak string `json:"cloak"`
+
+	CloakReasons []string `json:"cloak_reasons"`
+
+	CloakCheckedAt time.Time `json:"cloak_checked_at"`
 }
 
-// CTLogEntry is a raw CT log entry before scoring: output of the CT log HTTP
-// client, input to the parser.
-type CTLogEntry struct {
-	// Base64-decoded MerkleTreeLeaf bytes from the CT log API.
-	LeafInput []byte
-
-	// Base64-decoded extra_data bytes from the CT log API.
-	ExtraData []byte
-
-	Index int64
-
-	LogURL string
-}
-
-// ScoredDomain is the scoring engine's output; the poller builds the full Hit
-// from it plus certificate metadata.
 type ScoredDomain struct {
 	Domain string
 
@@ -99,9 +96,7 @@ type ScoredDomain struct {
 
 	MatchedKeywords []string
 
-	// Which heuristics fired; see the scoring package for the full key set.
 	Signals []string
 
-	// Strongest-match bucket: "crypto", "phishing", "ai", "hosted-abuse", or empty.
 	Category string
 }

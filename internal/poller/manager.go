@@ -1,88 +1,110 @@
+// Does:  Runs one poller per log of the run, each on the source its kind needs, and writes their cursors every 10 s and at stop.
+// Holds: Stop returns only after every poller has returned and their cursors were written once more after that.
+
 package poller
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
-	"github.com/ul0gic/ctsnare/internal/config"
 	"github.com/ul0gic/ctsnare/internal/domain"
+	"github.com/ul0gic/ctsnare/internal/fetch"
+	"github.com/ul0gic/ctsnare/internal/tilelog"
 )
 
-// Manager coordinates multiple Poller goroutines, one per configured CT log.
+// Why: A crash then re-reads at most 10 s of each log, which the domain-keyed upsert absorbs.
+const flushInterval = 10 * time.Second
+
+type Store interface {
+	domain.HitRecorder
+	domain.CursorStore
+}
+
 type Manager struct {
-	cfg       *config.Config
-	scorer    domain.Scorer
-	store     domain.Store
-	profile   *domain.Profile
-	backtrack int64
-	minScore  int
-	// session tags every stored hit so a run can be grouped and queried later
-	// via --session. Empty means hits are stored without a session tag.
-	session string
-	// trackDomains holds normalized apex targets for tracker mode, passed to
-	// every poller. Empty means keyword-scoring mode.
-	trackDomains []string
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
+	logs   []domain.LogDescriptor
+	client *fetch.Client
+	store  Store
+	s      Settings
+
+	pollers []*Poller
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	flushed chan struct{}
 }
 
-// NewManager creates a manager that launches one poller per configured CT log.
-// Non-empty trackDomains switches every poller to tracker mode; see NewPoller.
-func NewManager(cfg *config.Config, scorer domain.Scorer, store domain.Store, profile *domain.Profile, backtrack int64, minScore int, session string, trackDomains []string) *Manager {
-	return &Manager{
-		cfg:          cfg,
-		scorer:       scorer,
-		store:        store,
-		profile:      profile,
-		backtrack:    backtrack,
-		minScore:     minScore,
-		session:      session,
-		trackDomains: trackDomains,
+func NewManager(logs []domain.LogDescriptor, client *fetch.Client, store Store, s Settings) *Manager {
+	return &Manager{logs: logs, client: client, store: store, s: s}
+}
+
+func (m *Manager) Start(ctx context.Context, out Outputs) error {
+	stored, err := m.store.LoadCursors(ctx)
+	if err != nil {
+		return fmt.Errorf("loading cursors: %w", err)
 	}
-}
+	byKey := make(map[string]domain.LogCursor, len(stored))
+	for _, c := range stored {
+		byKey[c.Key] = c
+	}
 
-// Start launches one polling goroutine per CT log, returning immediately;
-// pollers run until ctx is cancelled. discardChan may be nil to skip discards.
-func (m *Manager) Start(ctx context.Context, hitChan chan<- domain.Hit, statsChan chan<- PollStats, discardChan chan<- string) error {
 	ctx, m.cancel = context.WithCancel(ctx)
-
-	for _, logCfg := range m.cfg.CTLogs {
-		p := NewPoller(
-			logCfg.URL,
-			logCfg.Name,
-			m.scorer,
-			m.store,
-			m.profile,
-			m.cfg.BatchSize,
-			m.cfg.PollInterval,
-			hitChan,
-			statsChan,
-			discardChan,
-			m.backtrack,
-			m.minScore,
-			m.session,
-			m.trackDomains,
-		)
-
-		m.wg.Add(1)
-		go func(poller *Poller, name string) {
-			defer m.wg.Done()
-			if err := poller.Run(ctx); err != nil {
-				slog.Error("poller exited with error", "log", name, "error", err)
-			}
-		}(p, logCfg.Name)
+	for _, desc := range m.logs {
+		p := NewPoller(desc, m.source(desc), m.store, m.s, byKey[desc.Key], out)
+		m.pollers = append(m.pollers, p)
+		m.wg.Go(func() { p.Run(ctx) })
 	}
+	m.flushed = make(chan struct{})
+	go m.flushEvery(ctx)
 
-	slog.Info("started pollers", "count", len(m.cfg.CTLogs))
+	slog.Info("started pollers", "count", len(m.pollers))
 	return nil
 }
 
-// Stop cancels all pollers and waits for them to exit.
-func (m *Manager) Stop() {
-	if m.cancel != nil {
-		m.cancel()
+func (m *Manager) source(desc domain.LogDescriptor) domain.LogSource {
+	if desc.Kind == domain.LogKindStatic {
+		return tilelog.NewSource(desc, m.client)
 	}
+	return newRFC6962Source(desc, m.client, m.s.BatchSize)
+}
+
+func (m *Manager) flushEvery(ctx context.Context) {
+	defer close(m.flushed)
+	ticker := time.NewTicker(flushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.save(ctx)
+		}
+	}
+}
+
+// Holds: A poller's cursor is read after its last handled batch, so every hit below its NextIndex was already stored.
+func (m *Manager) save(ctx context.Context) {
+	now := time.Now().UTC()
+	cursors := make([]domain.LogCursor, 0, len(m.pollers))
+	for _, p := range m.pollers {
+		c := p.Cursor()
+		c.UpdatedAt = now
+		cursors = append(cursors, c)
+	}
+	if err := m.store.SaveCursors(ctx, cursors); err != nil {
+		slog.Warn("cursors not saved", "error", err)
+	}
+}
+
+func (m *Manager) Stop(ctx context.Context) {
+	if m.cancel == nil {
+		return
+	}
+	m.cancel()
 	m.wg.Wait()
+	<-m.flushed
+	// Why: The caller's context is cancelled by the time it stops the pollers, and the last positions must still be written.
+	m.save(context.WithoutCancel(ctx))
 	slog.Info("all pollers stopped")
 }

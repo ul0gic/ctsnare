@@ -66,7 +66,7 @@ linters:
     govet:
       enable-all: true
       disable:
-        - fieldalignment # struct field-ordering churn — cosmetic, not worth the diff
+        - fieldalignment # struct field-ordering churn: cosmetic, not worth the diff
     gosec:
       excludes:
         - G104 # handled harder by errcheck

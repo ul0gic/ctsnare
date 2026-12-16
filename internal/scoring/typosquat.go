@@ -1,17 +1,26 @@
+// Does:  Scores registered labels, or their hyphen-separated parts, within a small edit distance of a brand as typosquats.
+// Holds: A brand shorter than typoMinLenDist1 bytes, or present as a substring, is never reported as a typosquat.
+
 package scoring
 
-import "strings"
+import (
+	"slices"
+	"strings"
+
+	"github.com/ul0gic/ctsnare/internal/profile"
+)
 
 const typosquatPoints = 3
 
-// Short brands tolerate one edit to limit false positives; longer brands absorb two.
+// Why: Short brands allow one edit to limit false positives; longer brands absorb two.
 const (
 	typoMinLenDist1 = 5
 	typoMinLenDist2 = 8
 )
 
-// scoreTyposquat reports brand keywords within an edit-distance window of a
-// registered label (not already an exact substring), prefixed "~" to flag fuzziness.
+// Why: A DNS label is at most 63 octets (RFC 1035 section 2.3.4); a brand within two edits of one fits these rows.
+const dlStackBrandLen = 63 + 2
+
 func scoreTyposquat(domainName string, brand []string) (matched []string) {
 	if len(brand) == 0 {
 		return nil
@@ -25,7 +34,7 @@ func scoreTyposquat(domainName string, brand []string) (matched []string) {
 		if len(lkw) < typoMinLenDist1 {
 			continue
 		}
-		// Exact substring is a literal keyword hit, already scored elsewhere.
+		// Why: An exact substring is already scored as a literal keyword hit.
 		if strings.Contains(lower, lkw) {
 			continue
 		}
@@ -53,25 +62,37 @@ func allowedDistance(brandLen int) int {
 	}
 }
 
-// labelNearBrand reports whether any registered label is within maxDist edits of brand.
 func labelNearBrand(registered, brand string, maxDist int) bool {
-	bl := len(brand)
-	for _, label := range strings.Split(registered, ".") {
-		if label == "" {
-			continue
-		}
-		if abs(len(label)-bl) > maxDist {
-			continue
-		}
-		if damerauLevenshtein(label, brand, maxDist) <= maxDist {
+	for label := range strings.SplitSeq(registered, ".") {
+		if nearBrand(label, brand, maxDist) {
 			return true
+		}
+		// Why: An ACE label's hyphens are encoding, not word breaks, and the homoglyph check already scores it.
+		if strings.HasPrefix(label, acePrefix) {
+			continue
+		}
+		for part := range strings.SplitSeq(label, "-") {
+			// Why: Two edits reach ordinary words inside hyphenated names ("macbook" to "facebook"), so a part gets one.
+			if part != label && nearBrand(part, brand, min(maxDist, 1)) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// damerauLevenshtein returns the optimal-string-alignment distance between a and b,
-// bailing out with maxDist+1 once a row's best exceeds maxDist.
+func nearBrand(s, brand string, maxDist int) bool {
+	if s == "" || abs(len(s)-len(brand)) > maxDist {
+		return false
+	}
+	// Why: A piece of a brand, such as "cloud" in "icloud", is far more often an ordinary word than a typo.
+	if strings.Contains(brand, s) || slices.Contains(profile.NotTyposquats, s) {
+		return false
+	}
+	return damerauLevenshtein(s, brand, maxDist) <= maxDist
+}
+
+// Does:  Returns the optimal-string-alignment distance, cut short at maxDist+1 once a whole row exceeds maxDist.
 func damerauLevenshtein(a, b string, maxDist int) int {
 	la, lb := len(a), len(b)
 	if la == 0 {
@@ -81,11 +102,14 @@ func damerauLevenshtein(a, b string, maxDist int) int {
 		return la
 	}
 
-	// prev2 = row i-2, prev = row i-1, cur = row i: one backing slice, three views.
-	buf := make([]int, 3*(lb+1))
+	var stack [3 * (dlStackBrandLen + 1)]int
+	buf := stack[:]
+	if lb > dlStackBrandLen {
+		buf = make([]int, 3*(lb+1))
+	}
 	prev2 := buf[:lb+1]
 	prev := buf[lb+1 : 2*(lb+1)]
-	cur := buf[2*(lb+1):]
+	cur := buf[2*(lb+1) : 3*(lb+1)]
 
 	for j := 0; j <= lb; j++ {
 		prev[j] = j

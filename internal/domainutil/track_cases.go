@@ -1,6 +1,8 @@
+// Does:  Holds the match cases that both the Go track matcher and the storage SQL predicate are checked against.
+// Holds: Every Target in the table is already normalized, as MatchesTrackTarget requires.
+
 package domainutil
 
-// TrackMatchCase is one row in the shared matcher case table; Target is pre-normalized.
 type TrackMatchCase struct {
 	Name   string
 	Domain string
@@ -8,8 +10,7 @@ type TrackMatchCase struct {
 	Want   bool
 }
 
-// TrackMatchCases is shared (not test-local) so the storage SQL parity test and
-// the Go matcher test reuse identical cases, guaranteeing the two never drift.
+// Why: It lives outside a _test file so the storage package's tests read the same cases.
 var TrackMatchCases = []TrackMatchCase{
 	{"apex exact", "openai.com", "openai.com", true},
 	{"subdomain", "api.openai.com", "openai.com", true},

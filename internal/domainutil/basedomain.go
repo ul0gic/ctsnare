@@ -1,46 +1,49 @@
-// Package domainutil extracts the registrable base domain by heuristic,
-// avoiding a golang.org/x/net/publicsuffix dependency.
+// Does:  Answers registrable-domain and public-suffix questions about a name from the list compiled into golang.org/x/net.
+// Holds: All three read a name as lower case with its "*." and one trailing dot removed, and only this file imports the list.
+
 package domainutil
 
-import "strings"
+import (
+	"net/netip"
+	"strings"
 
-// Second-level labels under ccTLDs that pull the base domain out to three labels
-// (e.g. "example.co.uk" not "co.uk").
-var ccTLDParts = map[string]bool{
-	"co":  true,
-	"com": true,
-	"org": true,
-	"net": true,
-	"gov": true,
-	"ac":  true,
-	"edu": true,
+	"golang.org/x/net/publicsuffix"
+)
+
+// Why: The list lookup is case-sensitive, and rows stored by older releases can hold upper case.
+func suffixListName(domainName string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(domainName, "*."), "."))
 }
 
-// BaseDomain returns the registrable base domain: the last two labels, or three
-// when the second-to-last is a ccTLD part (see ccTLDParts).
-//
-//	"foo.bar.netflixconfirmation.net" -> "netflixconfirmation.net"
-//	"insightandsound.co.uk"           -> "insightandsound.co.uk"
-//	"*.sub.example.com"               -> "example.com"
 func BaseDomain(domainName string) string {
-	domainName = strings.TrimPrefix(domainName, "*.")
-	domainName = strings.TrimSuffix(domainName, ".")
-
-	if domainName == "" {
-		return ""
+	name := suffixListName(domainName)
+	base, err := publicsuffix.EffectiveTLDPlusOne(name)
+	// Why: The lookup refuses a public suffix, a single label or an IP address, and each such name is its own base domain.
+	if err != nil {
+		return name
 	}
+	return base
+}
 
-	labels := strings.Split(domainName, ".")
-	n := len(labels)
-
-	if n <= 2 {
-		return domainName
+// Holds: An IP address and the empty name are never a suffix, though the list's lookup returns either one whole.
+func IsPublicSuffix(domainName string) bool {
+	name := suffixListName(domainName)
+	if name == "" {
+		return false
 	}
-
-	secondToLast := strings.ToLower(labels[n-2])
-	if ccTLDParts[secondToLast] && n >= 3 {
-		return strings.Join(labels[n-3:], ".")
+	if _, err := netip.ParseAddr(name); err == nil {
+		return false
 	}
+	suffix, _ := publicsuffix.PublicSuffix(name)
+	return suffix == name
+}
 
-	return strings.Join(labels[n-2:], ".")
+func HasListedSuffix(domainName string) bool {
+	name := suffixListName(domainName)
+	if _, err := netip.ParseAddr(name); err == nil {
+		return false
+	}
+	suffix, icann := publicsuffix.PublicSuffix(name)
+	// Why: A private-section match comes back as not ICANN, and only the default rule returns a single label that is not ICANN.
+	return icann || strings.Contains(suffix, ".")
 }

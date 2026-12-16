@@ -1,3 +1,6 @@
+// Does:  Clears stored hits with their facts, pages, patterns and campaigns, keeping log cursors, and computes the statistics `db stats` prints.
+// Holds: Top keywords are ordered by count, then by keyword, so the same rows always give the same list.
+
 package storage
 
 import (
@@ -9,16 +12,31 @@ import (
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
-// ClearAll removes all hits from the database.
 func (d *DB) ClearAll(ctx context.Context) error {
-	_, err := d.db.ExecContext(ctx, "DELETE FROM hits")
+	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("beginning clear transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
+
+	// Why: Facts and pages go first, so the delete triggers on hits find nothing left to remove row by row.
+	for _, stmt := range []string{"DELETE FROM hit_facts", "DELETE FROM patterns", "DELETE FROM pages"} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("clearing stored hits: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM hits"); err != nil {
 		return fmt.Errorf("clearing all hits: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM campaigns"); err != nil {
+		return fmt.Errorf("clearing all campaigns: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("committing clear: %w", err)
 	}
 	return nil
 }
 
-// ClearSession removes all hits matching the given session tag.
 func (d *DB) ClearSession(ctx context.Context, session string) error {
 	_, err := d.db.ExecContext(ctx, "DELETE FROM hits WHERE session = ?", session)
 	if err != nil {
@@ -27,7 +45,6 @@ func (d *DB) ClearSession(ctx context.Context, session string) error {
 	return nil
 }
 
-// Stats returns aggregate statistics about stored hits.
 func (d *DB) Stats(ctx context.Context) (domain.DBStats, error) {
 	var stats domain.DBStats
 
@@ -78,8 +95,6 @@ func (d *DB) Stats(ctx context.Context) (domain.DBStats, error) {
 	return stats, nil
 }
 
-// topKeywords parses the keywords JSON arrays from all hits, counts
-// occurrences, and returns the top N keywords.
 func (d *DB) topKeywords(ctx context.Context, limit int) ([]domain.KeywordCount, error) {
 	rows, err := d.db.QueryContext(ctx, "SELECT keywords FROM hits")
 	if err != nil {
@@ -108,7 +123,6 @@ func (d *DB) topKeywords(ctx context.Context, limit int) ([]domain.KeywordCount,
 	return topN(counts, limit), nil
 }
 
-// topN returns the top N entries from a frequency map, sorted by count descending.
 func topN(counts map[string]int, n int) []domain.KeywordCount {
 	type kv struct {
 		key   string
@@ -120,11 +134,12 @@ func topN(counts map[string]int, n int) []domain.KeywordCount {
 		items = append(items, kv{k, v})
 	}
 
-	// Simple selection sort for small N -- typically 10 items.
 	for i := 0; i < len(items) && i < n; i++ {
 		maxIdx := i
 		for j := i + 1; j < len(items); j++ {
-			if items[j].count > items[maxIdx].count {
+			// Why: Map iteration order is unspecified (Go spec, For statements), so equal counts are ordered by key.
+			if items[j].count > items[maxIdx].count ||
+				(items[j].count == items[maxIdx].count && items[j].key < items[maxIdx].key) {
 				maxIdx = j
 			}
 		}
@@ -147,14 +162,14 @@ func topN(counts map[string]int, n int) []domain.KeywordCount {
 	return result
 }
 
-// parseTimestamp attempts to parse a timestamp string returned by SQLite.
-// Returns zero time if the string is empty or unparseable.
+// Does:  Parses a stored timestamp in any of the listed layouts, returning the zero time when none matches.
 func parseTimestamp(s string) time.Time {
 	if s == "" {
 		return time.Time{}
 	}
-	// Try common SQLite timestamp formats.
+	// Why: The product writes timestampFormat, and no earlier layout matches it, so trying it first saves three failed parses per value.
 	formats := []string{
+		timestampFormat,
 		"2006-01-02 15:04:05.999999999-07:00",
 		"2006-01-02T15:04:05.999999999-07:00",
 		"2006-01-02 15:04:05.999999999Z07:00",
@@ -162,7 +177,6 @@ func parseTimestamp(s string) time.Time {
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02T15:04:05.999999999",
 		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05Z",
 		time.RFC3339Nano,
 		time.RFC3339,
 	}
@@ -174,4 +188,19 @@ func parseTimestamp(s string) time.Time {
 	return time.Time{}
 }
 
-var _ domain.Store = (*DB)(nil)
+var (
+	_ domain.Store               = (*DB)(nil)
+	_ domain.HitRecorder         = (*DB)(nil)
+	_ domain.CursorStore         = (*DB)(nil)
+	_ domain.CampaignStore       = (*DB)(nil)
+	_ domain.ReprobeStore        = (*DB)(nil)
+	_ domain.FingerprintStore    = (*DB)(nil)
+	_ domain.RescoreStore        = (*DB)(nil)
+	_ domain.ReportStore         = (*DB)(nil)
+	_ domain.CategoryCounter     = (*DB)(nil)
+	_ domain.CampaignTraitReader = (*DB)(nil)
+	_ domain.PageStore           = (*DB)(nil)
+	_ domain.LiveReader          = (*DB)(nil)
+	_ domain.SignalHolder        = (*DB)(nil)
+	_ domain.FactAccess          = (*DB)(nil)
+)

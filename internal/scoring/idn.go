@@ -1,3 +1,6 @@
+// Does:  Scores A-labels and matches keywords against a domain's decoded, homoglyph-folded form.
+// Holds: A keyword counts as a homoglyph match only when absent from the raw domain, so one hit never scores twice.
+
 package scoring
 
 import (
@@ -6,45 +9,43 @@ import (
 	"golang.org/x/net/idna"
 )
 
-// Bonus for any "xn--" A-label: legitimate IDNs, but a strong homograph signal worth surfacing.
+// Why: Most IDNs are legitimate, but any A-label can carry a homograph, so it earns points on its own.
 const punycodePoints = 2
 
-// scorePunycode returns punycodePoints when any label is an "xn--" A-label.
+// Why: RFC 5890 section 2.3.2.5 fixes "xn--" as the ACE prefix that begins every A-label.
+const acePrefix = "xn--"
+
 func scorePunycode(domainName string) int {
 	lower := strings.ToLower(domainName)
-	for _, label := range strings.Split(lower, ".") {
-		if strings.HasPrefix(label, "xn--") {
+	for label := range strings.SplitSeq(lower, ".") {
+		if strings.HasPrefix(label, acePrefix) {
 			return punycodePoints
 		}
 	}
 	return 0
 }
 
-// confusableForm decodes punycode A-labels and folds homoglyphs to ASCII so keyword
-// matching catches homograph attacks; hasPuny is false (and folded is the raw lower form) when there is no A-label.
 func confusableForm(domainName string) (folded string, hasPuny bool) {
 	lower := strings.ToLower(domainName)
-	if !strings.Contains(lower, "xn--") {
+	if !strings.Contains(lower, acePrefix) {
 		return lower, false
 	}
 
-	// On decode error fall back to the raw lower form so a malformed label cannot crash the hot path.
+	// Why: A malformed A-label from an untrusted certificate is still scored, in its raw lower-case form.
 	decoded, err := idna.ToUnicode(lower)
 	if err != nil {
 		decoded = lower
 	}
 
-	return foldConfusables(decoded), true
+	// Why: x/net/idna's Punycode profile decodes raw, so uppercase code points survive and the fold map is lowercase.
+	return foldConfusables(strings.ToLower(decoded)), true
 }
 
-// confusableMatch is a keyword that matched only after confusable folding.
 type confusableMatch struct {
 	keyword string
 	points  int
 }
 
-// scoreConfusableKeywords returns keywords matching the confusable-folded form but
-// not the raw ASCII (so a homograph hit counts once), prefixed "*" to flag folding.
 func scoreConfusableKeywords(domainName string, brand, generic []string) []confusableMatch {
 	folded, hasPuny := confusableForm(domainName)
 	if !hasPuny {
@@ -63,7 +64,6 @@ func scoreConfusableKeywords(domainName string, brand, generic []string) []confu
 	return matches
 }
 
-// appendConfusableMatch credits a keyword only when it appears in folded but not raw.
 func appendConfusableMatch(matches []confusableMatch, folded, raw, kw string, points int) []confusableMatch {
 	lkw := strings.ToLower(kw)
 	if strings.Contains(folded, lkw) && !strings.Contains(raw, lkw) {

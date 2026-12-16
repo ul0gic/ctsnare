@@ -1,15 +1,18 @@
+// Does:  Scores keyword matches and domain shape: TLD tier, numeric SLD, deceptive prefix, length, hyphens, digits.
+// Holds: A keyword of shortKeywordMaxLen bytes or fewer matches only as a whole token, never inside a longer one.
+
 package scoring
 
 import (
 	"strings"
 	"unicode"
+
+	"github.com/ul0gic/ctsnare/internal/domainutil"
 )
 
-// At/below this length a keyword must match on a token boundary, else short tokens
-// like "dhl" match random gibberish ("...edhljmrsqpqx...") and flood the feed.
+// Why: Without the boundary rule, short keywords such as "dhl" match inside random labels and flood the feed.
 const shortKeywordMaxLen = 4
 
-// matchKeywords returns the keywords found in domain (case-insensitive); the caller assigns points.
 func matchKeywords(domain string, keywords []string, _ int) []string {
 	lower := strings.ToLower(domain)
 	var matched []string
@@ -31,8 +34,6 @@ func keywordMatches(haystack, kw string) bool {
 	return matchesAtBoundary(haystack, kw)
 }
 
-// matchesAtBoundary reports whether kw appears in haystack delimited on both sides
-// by a token boundary (string edge or '.'/'-'), treating labels and hyphen segments as tokens.
 func matchesAtBoundary(haystack, kw string) bool {
 	from := 0
 	for {
@@ -59,8 +60,6 @@ func isBoundary(s string, i int) bool {
 	return s[i] == '.' || s[i] == '-'
 }
 
-// scoreTLDTier returns the points and signal key for the domain's TLD tier (burner
-// over cheap), with profile suspiciousTLDs as extra cheap-tier entries; (0, "") if none.
 func (e *Engine) scoreTLDTier(domain string, profileSuspicious []string) (int, string) {
 	lower := strings.ToLower(domain)
 	if hasAnyTLDSuffix(lower, e.burnerTLDs) {
@@ -72,7 +71,6 @@ func (e *Engine) scoreTLDTier(domain string, profileSuspicious []string) (int, s
 	return 0, ""
 }
 
-// Duplicated from config to keep a config import out of the hot path; a test asserts equality.
 const (
 	tldBurnerPoints = 6
 	tldCheapPoints  = 1
@@ -80,7 +78,7 @@ const (
 
 func hasAnyTLDSuffix(lower string, tlds []string) bool {
 	for _, tld := range tlds {
-		if strings.HasSuffix(lower, strings.ToLower(tld)) {
+		if domainutil.MatchesTrackTarget(lower, domainutil.NormalizeTrackTarget(tld)) {
 			return true
 		}
 	}
@@ -89,9 +87,8 @@ func hasAnyTLDSuffix(lower string, tlds []string) bool {
 
 const numericSLDPoints = 3
 
-// scoreNumericSLD fires on an all-digit SLD (len >= 3) only on a tiered TLD: numeric
-// SLDs on neutral TLDs (12306.cn) are often legitimate, but per Interisle near-diagnostic on burner registries.
 func scoreNumericSLD(domain, tier string) int {
+	// Why: All-digit SLDs are common and legitimate on neutral TLDs (12306.cn), so only a tiered TLD makes one count.
 	if tier != SignalBurnerTLD && tier != SignalSuspiciousTLD {
 		return 0
 	}
@@ -109,18 +106,12 @@ func scoreNumericSLD(domain, tier string) int {
 
 const deceptivePrefixPoints = 2
 
-// scoreDeceptivePrefix fires on a com-/www-/-com label shape (paypal-com.icu) that spoofs
-// a "...com." path, but only with corroboration: a keyword match, tiered TLD, or brand hit.
 func scoreDeceptivePrefix(domain string, keywordHit, tieredTLD, brandHit bool) int {
 	if !keywordHit && !tieredTLD && !brandHit {
 		return 0
 	}
 	lower := strings.ToLower(domain)
-	labels := strings.Split(lower, ".")
-	if len(labels) == 0 {
-		return 0
-	}
-	leading := labels[0]
+	leading, _, _ := strings.Cut(lower, ".")
 	sld := registeredSLD(lower)
 	if hasDeceptiveShape(leading) || hasDeceptiveShape(sld) {
 		return deceptivePrefixPoints
@@ -137,7 +128,6 @@ func hasDeceptiveShape(label string) bool {
 		strings.HasSuffix(label, "-com")
 }
 
-// scoreDomainLength returns +1 when the registered domain portion exceeds 30 characters.
 func scoreDomainLength(domain string) int {
 	registered := registeredPart(domain)
 	if len(registered) > 30 {
@@ -146,16 +136,20 @@ func scoreDomainLength(domain string) int {
 	return 0
 }
 
-// scoreHyphenDensity returns +1 when the registered domain contains 2 or more hyphens.
 func scoreHyphenDensity(domain string) int {
-	registered := registeredPart(domain)
-	if strings.Count(registered, "-") >= 2 {
+	hyphens := 0
+	for label := range strings.SplitSeq(registeredPart(domain), ".") {
+		if len(label) >= len(acePrefix) && strings.EqualFold(label[:len(acePrefix)], acePrefix) {
+			label = label[len(acePrefix):]
+		}
+		hyphens += strings.Count(label, "-")
+	}
+	if hyphens >= 2 {
 		return 1
 	}
 	return 0
 }
 
-// scoreNumberSequences returns +1 when the domain contains 4 or more consecutive digits.
 func scoreNumberSequences(domain string) int {
 	consecutive := 0
 	for _, r := range domain {
@@ -171,7 +165,6 @@ func scoreNumberSequences(domain string) int {
 	return 0
 }
 
-// scoreMultiKeywordBonus returns +2 when 3 or more keywords matched.
 func scoreMultiKeywordBonus(matchCount int) int {
 	if matchCount >= 3 {
 		return 2
@@ -179,7 +172,7 @@ func scoreMultiKeywordBonus(matchCount int) int {
 	return 0
 }
 
-// registeredPart drops the TLD: "evil.phishing.xyz" -> "evil.phishing", "example.com" -> "example".
+// Does:  Drops only the last label, so "shop.example.co.uk" gives "shop.example.co".
 func registeredPart(domain string) string {
 	idx := strings.LastIndex(domain, ".")
 	if idx < 0 {
@@ -188,7 +181,6 @@ func registeredPart(domain string) string {
 	return domain[:idx]
 }
 
-// registeredSLD returns the rightmost label of the registered part: "login.paypal.xyz" -> "paypal".
 func registeredSLD(domain string) string {
 	registered := registeredPart(strings.ToLower(domain))
 	if idx := strings.LastIndex(registered, "."); idx >= 0 {

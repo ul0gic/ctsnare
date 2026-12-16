@@ -1,3 +1,6 @@
+// Does:  Scores a label shaped like machine output (DGA): high entropy, or a long consonant run with a digit.
+// Holds: Only labels of entropyMinLen bytes or more are judged, and a domain earns at most dgaPoints.
+
 package scoring
 
 import (
@@ -7,8 +10,7 @@ import (
 
 const dgaPoints = 1
 
-// Entropy alone is a weak discriminator at label lengths ("stackoverflow" 3.55
-// vs random base32 3.46 overlap), so a high consonant-run-plus-digit shape is OR'd in.
+// Why: Entropy alone overlaps real words here ("stackoverflow" is 3.55), so a consonant run with a digit counts too.
 const (
 	entropyMinLen      = 10
 	entropyThreshold   = 3.6
@@ -17,7 +19,7 @@ const (
 
 func scoreDGA(domainName string) int {
 	registered := registeredPart(strings.ToLower(domainName))
-	for _, label := range strings.Split(registered, ".") {
+	for label := range strings.SplitSeq(registered, ".") {
 		if len(label) < entropyMinLen {
 			continue
 		}

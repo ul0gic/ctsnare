@@ -1,4 +1,6 @@
-// Package profile manages keyword profiles for domain scoring.
+// Does:  Keeps the built-in and custom keyword profiles and resolves a custom profile that extends a built-in.
+// Holds: LoadProfile returns a copy, so a caller that reassigns a field never changes the stored profile.
+
 package profile
 
 import (
@@ -8,32 +10,28 @@ import (
 	"github.com/ul0gic/ctsnare/internal/domain"
 )
 
-// Manager loads and manages keyword profiles, satisfying domain.ProfileLoader.
 type Manager struct {
 	profiles map[string]domain.Profile
 }
 
-// NewManager pre-loads the built-in profiles plus any custom profiles, which may
-// extend a built-in by name (see resolveProfile).
 func NewManager(customProfiles map[string]domain.Profile) *Manager {
 	m := &Manager{
 		profiles: make(map[string]domain.Profile),
 	}
 
-	m.profiles["crypto"] = CryptoProfile
-	m.profiles["phishing"] = PhishingProfile
-	m.profiles["ai"] = AIProfile
-	m.profiles["all"] = AllProfile
+	builtins := make(map[string]domain.Profile)
+	for _, p := range builtinProfiles() {
+		builtins[p.Name] = p
+		m.profiles[p.Name] = p
+	}
 
 	for name, custom := range customProfiles {
-		resolved := resolveProfile(name, custom, m.profiles)
-		m.profiles[name] = resolved
+		m.profiles[name] = resolveProfile(name, custom, builtins)
 	}
 
 	return m
 }
 
-// LoadProfile returns the named profile or an error if it does not exist.
 func (m *Manager) LoadProfile(name string) (*domain.Profile, error) {
 	p, ok := m.profiles[name]
 	if !ok {
@@ -42,7 +40,6 @@ func (m *Manager) LoadProfile(name string) (*domain.Profile, error) {
 	return &p, nil
 }
 
-// ListProfiles returns all available profile names in sorted order.
 func (m *Manager) ListProfiles() []string {
 	names := make([]string, 0, len(m.profiles))
 	for name := range m.profiles {
@@ -52,21 +49,22 @@ func (m *Manager) ListProfiles() []string {
 	return names
 }
 
-// resolveProfile inherits from a built-in when custom.Description is "extends:<base>";
-// the convention lives in Description to avoid adding a field to the frozen domain.Profile.
 func resolveProfile(name string, custom domain.Profile, builtins map[string]domain.Profile) domain.Profile {
-	const prefix = "extends:"
-	if len(custom.Description) > len(prefix) && custom.Description[:len(prefix)] == prefix {
-		baseName := custom.Description[len(prefix):]
-		if base, ok := builtins[baseName]; ok {
-			return domain.Profile{
-				Name:           name,
-				BrandKeywords:  mergeUnique(base.BrandKeywords, custom.BrandKeywords),
-				Keywords:       mergeUnique(base.Keywords, custom.Keywords),
-				SuspiciousTLDs: mergeUnique(base.SuspiciousTLDs, custom.SuspiciousTLDs),
-				SkipSuffixes:   mergeUnique(base.SkipSuffixes, custom.SkipSuffixes),
-				Description:    "Custom profile extending " + baseName,
-			}
+	baseName := custom.Base()
+	if base, ok := builtins[baseName]; ok {
+		description := custom.Description
+		// Why: A profile written in the older form holds "extends:<base>" in its description, which is no description.
+		if custom.Extends == "" || description == "" {
+			description = "Custom profile extending " + baseName
+		}
+		return domain.Profile{
+			Name:           name,
+			BrandKeywords:  mergeUnique(base.BrandKeywords, custom.BrandKeywords),
+			Keywords:       mergeUnique(base.Keywords, custom.Keywords),
+			SuspiciousTLDs: mergeUnique(base.SuspiciousTLDs, custom.SuspiciousTLDs),
+			SkipSuffixes:   mergeUnique(base.SkipSuffixes, custom.SkipSuffixes),
+			Description:    description,
+			Extends:        baseName,
 		}
 	}
 

@@ -1,9 +1,10 @@
+// Does:  Maps each built-in keyword to the category of the scam-type profile it comes from.
+// Holds: A category is the name of a scam-type profile, and a keyword in several keeps the first in profile order.
+
 package profile
 
 import "strings"
 
-// CategoryKeywords maps lowercased keyword -> built-in bucket for best-effort hit
-// attribution; on overlap the first registered profile (crypto, then phishing, then ai) wins.
 func CategoryKeywords() map[string]string {
 	m := make(map[string]string)
 	register := func(category string, keywords ...[]string) {
@@ -16,8 +17,8 @@ func CategoryKeywords() map[string]string {
 			}
 		}
 	}
-	register("crypto", CryptoProfile.BrandKeywords, CryptoProfile.Keywords)
-	register("phishing", PhishingProfile.BrandKeywords, PhishingProfile.Keywords)
-	register("ai", AIProfile.BrandKeywords, AIProfile.Keywords)
+	for _, p := range scamProfiles {
+		register(p.Name, p.BrandKeywords, p.Keywords)
+	}
 	return m
 }

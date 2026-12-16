@@ -1,9 +1,12 @@
-// Package storage implements SQLite-backed persistence for ctsnare.
+// Does:  Opens the SQLite database with its connection pragmas and brings its schema to the current version.
+// Holds: Every pooled connection gets its pragmas through the DSN, and each numbered schema step commits only together with its version.
+
 package storage
 
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,20 +14,34 @@ import (
 
 	"github.com/ul0gic/ctsnare/internal/domainutil"
 
-	// Pure Go SQLite driver -- no CGo, compiles into the binary.
+	// Why: The blank import registers the pure-Go "sqlite" driver that sql.Open names, with no cgo.
 	_ "modernc.org/sqlite"
 )
 
-// DB wraps a SQLite connection and provides ctsnare's persistence operations.
 type DB struct {
 	db *sql.DB
 }
 
-// NewDB opens or creates the database at dbPath, enables WAL mode, runs
-// migrations, and creates parent directories as needed.
+// Why: busy_timeout and foreign_keys hold per connection, so they go in the DSN the driver applies to every pooled connection.
+const connPragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)"
+
+// Why: A SQLite URI path takes ? as %3f and # as %23 and reads %HH escapes, so % is escaped too (https://www.sqlite.org/uri.html, sections 3 and 3.1).
+var uriPathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+
+// Why: The driver cuts a plain filename at its first ?, so a path holding one is given as a file: URI.
+func dsn(dbPath string) string {
+	if !strings.Contains(dbPath, "?") {
+		return dbPath + "?" + connPragmas
+	}
+	path := uriPathEscaper.Replace(dbPath)
+	// Why: After file: a // starts an authority, and SQLite refuses any but empty or localhost (https://www.sqlite.org/uri.html, section 3).
+	for strings.Contains(path, "//") {
+		path = strings.ReplaceAll(path, "//", "/")
+	}
+	return "file:" + path + "?" + connPragmas
+}
+
 func NewDB(dbPath string) (_ *DB, err error) {
-	// One-shot startup setup runs against a background context; the caller's
-	// request context is not yet available at construction time.
 	ctx := context.Background()
 
 	dir := filepath.Dir(dbPath)
@@ -32,20 +49,19 @@ func NewDB(dbPath string) (_ *DB, err error) {
 		return nil, fmt.Errorf("creating database directory %s: %w", dir, err)
 	}
 
-	sqlDB, err := sql.Open("sqlite", dbPath)
+	sqlDB, err := sql.Open("sqlite", dsn(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("opening database %s: %w", dbPath, err)
 	}
-	// Close the connection if any setup step below fails. The close error is
-	// intentionally subordinate to the primary setup error.
+	// Why: The caller never receives this handle, so a failure to close it is not one the caller can act on.
 	defer func() {
 		if err != nil {
 			_ = sqlDB.Close()
 		}
 	}()
 
-	if err = applyPragmas(ctx, sqlDB); err != nil {
-		return nil, err
+	if err = sqlDB.PingContext(ctx); err != nil {
+		return nil, fmt.Errorf("opening database %s: %w", dbPath, err)
 	}
 
 	if _, err = sqlDB.ExecContext(ctx, schemaSQL); err != nil {
@@ -59,27 +75,6 @@ func NewDB(dbPath string) (_ *DB, err error) {
 	return &DB{db: sqlDB}, nil
 }
 
-// applyPragmas sets WAL mode, a busy timeout so writers wait instead of failing
-// with SQLITE_BUSY, and foreign-key enforcement.
-func applyPragmas(ctx context.Context, sqlDB *sql.DB) error {
-	pragmas := []struct {
-		stmt string
-		desc string
-	}{
-		{"PRAGMA journal_mode=WAL", "enabling WAL mode"},
-		{"PRAGMA busy_timeout=5000", "setting busy timeout"},
-		{"PRAGMA foreign_keys=ON", "enabling foreign keys"},
-	}
-	for _, p := range pragmas {
-		if _, err := sqlDB.ExecContext(ctx, p.stmt); err != nil {
-			return fmt.Errorf("%s: %w", p.desc, err)
-		}
-	}
-	return nil
-}
-
-// runMigrations applies the V2 and V3 schema migrations and backfills the
-// base_domain column. All steps are idempotent and safe to re-run.
 func runMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if err := runMigrationV2(ctx, sqlDB); err != nil {
 		return fmt.Errorf("running V2 migration: %w", err)
@@ -93,10 +88,81 @@ func runMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if err := backfillBaseDomain(ctx, sqlDB); err != nil {
 		return fmt.Errorf("backfilling base_domain: %w", err)
 	}
+	var version int
+	if err := sqlDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("reading schema version: %w", err)
+	}
+	// Why: An open of a database already at the current step only reads, so it never waits on the write lock a running watch holds.
+	if version >= schemaVersion {
+		return nil
+	}
+	for _, step := range schemaSteps {
+		if step.version <= version {
+			continue
+		}
+		if err := immediate(ctx, sqlDB, func(conn *sql.Conn) error {
+			return applySchemaStep(ctx, conn, step.version, step.sql)
+		}); err != nil {
+			return fmt.Errorf("running V%d migration: %w", step.version, err)
+		}
+	}
 	return nil
 }
 
-// runMigrationV2 adds enrichment and bookmark columns to the hits table.
+// Holds: fn runs inside one BEGIN IMMEDIATE transaction on one connection, which commits only when fn returns nil.
+func immediate(ctx context.Context, sqlDB *sql.DB, fn func(conn *sql.Conn) error) (err error) {
+	// Why: BEGIN, COMMIT and every statement between them must run on one connection, which the pool does not promise.
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("reserving a connection: %w", err)
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("releasing the connection: %w", closeErr))
+		}
+	}()
+
+	// Why: IMMEDIATE takes the write lock before the first read, so a read never has to upgrade to a lock another writer holds (SQLITE_BUSY).
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		// Why: A cancelled context must not stop the rollback, or the connection would go back to the pool inside a transaction.
+		if _, rbErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rbErr != nil {
+			err = errors.Join(err, fmt.Errorf("rolling back: %w", rbErr))
+		}
+	}()
+
+	if err = fn(conn); err != nil {
+		return err
+	}
+	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("committing: %w", err)
+	}
+	return nil
+}
+
+// Does:  Applies one schema step and sets its version, unless another open applied it first.
+func applySchemaStep(ctx context.Context, conn *sql.Conn, version int, stepSQL string) error {
+	var current int
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
+		return fmt.Errorf("reading schema version: %w", err)
+	}
+	if current >= version {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, stepSQL); err != nil {
+		return fmt.Errorf("applying schema changes: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", version)); err != nil {
+		return fmt.Errorf("setting schema version: %w", err)
+	}
+	return nil
+}
+
 func runMigrationV2(ctx context.Context, sqlDB *sql.DB) error {
 	stmts := strings.Split(migrationV2SQL, ";")
 	for _, stmt := range stmts {
@@ -105,7 +171,7 @@ func runMigrationV2(ctx context.Context, sqlDB *sql.DB) error {
 			continue
 		}
 		if _, err := sqlDB.ExecContext(ctx, stmt); err != nil {
-			// SQLite lacks ADD COLUMN IF NOT EXISTS; this is the idempotency check.
+			// Why: SQLite has no ADD COLUMN IF NOT EXISTS, so a duplicate column means the step already ran.
 			if strings.Contains(err.Error(), "duplicate column name") {
 				continue
 			}
@@ -119,18 +185,14 @@ func runMigrationV2(ctx context.Context, sqlDB *sql.DB) error {
 	return nil
 }
 
-// runMigrationV3 adds the base_domain column for subdomain grouping.
 func runMigrationV3(ctx context.Context, sqlDB *sql.DB) error {
 	return runColumnMigration(ctx, sqlDB, "V3", migrationV3SQL, migrationV3IndexSQL)
 }
 
-// runMigrationV4 adds the signals + category columns.
 func runMigrationV4(ctx context.Context, sqlDB *sql.DB) error {
 	return runColumnMigration(ctx, sqlDB, "V4", migrationV4SQL, migrationV4IndexSQL)
 }
 
-// runColumnMigration runs ADD COLUMN statements then index creation. SQLite lacks
-// ADD COLUMN IF NOT EXISTS, so ignoring "duplicate column name" is the idempotency check.
 func runColumnMigration(ctx context.Context, sqlDB *sql.DB, label, columnSQL, indexSQL string) error {
 	for _, stmt := range strings.Split(columnSQL, ";") {
 		stmt = strings.TrimSpace(stmt)
@@ -138,6 +200,7 @@ func runColumnMigration(ctx context.Context, sqlDB *sql.DB, label, columnSQL, in
 			continue
 		}
 		if _, err := sqlDB.ExecContext(ctx, stmt); err != nil {
+			// Why: SQLite has no ADD COLUMN IF NOT EXISTS, so a duplicate column means the step already ran.
 			if strings.Contains(err.Error(), "duplicate column name") {
 				continue
 			}
@@ -150,14 +213,11 @@ func runColumnMigration(ctx context.Context, sqlDB *sql.DB, label, columnSQL, in
 	return nil
 }
 
-// baseDomainUpdate pairs a stored domain with its computed base domain.
 type baseDomainUpdate struct {
 	domain     string
 	baseDomain string
 }
 
-// backfillBaseDomain fills base_domain for rows missing it; runs once after the
-// V3 upgrade and is a no-op thereafter.
 func backfillBaseDomain(ctx context.Context, sqlDB *sql.DB) error {
 	updates, err := collectBackfillUpdates(ctx, sqlDB)
 	if err != nil {
@@ -169,8 +229,6 @@ func backfillBaseDomain(ctx context.Context, sqlDB *sql.DB) error {
 	return applyBackfillUpdates(ctx, sqlDB, updates)
 }
 
-// collectBackfillUpdates loads every row missing a base_domain and computes the
-// base domain for each.
 func collectBackfillUpdates(ctx context.Context, sqlDB *sql.DB) ([]baseDomainUpdate, error) {
 	rows, err := sqlDB.QueryContext(ctx, "SELECT domain FROM hits WHERE base_domain = '' OR base_domain IS NULL")
 	if err != nil {
@@ -192,7 +250,6 @@ func collectBackfillUpdates(ctx context.Context, sqlDB *sql.DB) ([]baseDomainUpd
 	return updates, nil
 }
 
-// applyBackfillUpdates writes the computed base domains in a single transaction.
 func applyBackfillUpdates(ctx context.Context, sqlDB *sql.DB, updates []baseDomainUpdate) error {
 	tx, err := sqlDB.BeginTx(ctx, nil)
 	if err != nil {
